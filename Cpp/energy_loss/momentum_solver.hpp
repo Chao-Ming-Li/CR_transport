@@ -33,11 +33,20 @@ namespace cr_momentum {
         std::vector<double> divergence_; // [R][z], in yr^-1.
         std::vector<double> faces_, widths_; // Rigidity faces and linear bin widths, GV.
         std::vector<double> diff_left_, diff_right_; // Interior diffusive face-flux coefficients.
-        struct Workspace {
-            explicit Workspace(int n) : a(n), b(n), c(n), rhs(n) {}
-            std::vector<double> a, b, c, rhs;
+        // Cells sharing one divergence share one CN system. Each class caches
+        // the explicit (I + dt/2 L) rows and the Thomas factors of (I - dt/2 L).
+        struct System {
+            std::vector<double> lower, diagonal, upper; // Explicit operator rows.
+            std::vector<double> sub, cp, inverse_pivot; // Implicit Thomas factors.
         };
-        std::vector<Workspace> work_;
+        System build_system(double divergence) const;
+        std::vector<System> systems_;
+        // Per radial row: maximal runs [begin, end) of z cells sharing a system.
+        struct Run {
+            int begin, end, system;
+        };
+        std::vector<std::vector<Run>> runs_;
+        std::vector<std::vector<double>> work_; // Per-thread [rigidity][z] line storage.
     };
 
 } // namespace cr_momentum

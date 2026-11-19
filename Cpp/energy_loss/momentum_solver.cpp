@@ -1,6 +1,7 @@
 #include "momentum_solver.hpp"
 
 #include <algorithm>
+#include <map>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -10,8 +11,8 @@ namespace cr_momentum {
 
     Solver::Solver(const SpatialGrid &grid, const RgGrid &Rg, const Field2D &vR, const Field2D &vZ, const cr_diffusion::DiffusionModel &model, double dt, Boundary lower, Boundary upper)
         : nR_(grid.nR()), nz_(grid.nz()), n_(Rg.size()), dt_(dt), lower_boundary_(lower), upper_boundary_(upper),
-          divergence_(static_cast<std::size_t>(nR_) * nz_), faces_(n_ + 1), widths_(n_), diff_left_(n_ + 1, 0.0), diff_right_(n_ + 1, 0.0) {
-        work_.emplace_back(n_);
+          divergence_(static_cast<std::size_t>(nR_) * nz_), faces_(n_ + 1), widths_(n_), diff_left_(n_ + 1, 0.0), diff_right_(n_ + 1, 0.0),
+          runs_(nR_) {
         for (int k = 0; k <= n_; ++k) {
             faces_[k] = Rg.face(k);
         }
@@ -37,81 +38,139 @@ namespace cr_momentum {
                 divergence_[static_cast<std::size_t>(i) * nz_ + j] = div;
             }
         }
+
+        // The rigidity coefficients are spatially uniform, so the CN matrix depends
+        // only on the local divergence. Factor each distinct matrix once.
+        std::map<double, int> system_index;
+        for (int i = 0; i < nR_; ++i) {
+            for (int j = 0; j < nz_; ++j) {
+                const double div = divergence_[static_cast<std::size_t>(i) * nz_ + j];
+                auto [it, inserted] = system_index.try_emplace(div, static_cast<int>(systems_.size()));
+                if (inserted)
+                    systems_.push_back(build_system(div));
+                std::vector<Run> &row = runs_[i];
+                if (!row.empty() && row.back().system == it->second && row.back().end == j)
+                    ++row.back().end;
+                else
+                    row.push_back({j, j + 1, it->second});
+            }
+        }
+        work_.emplace_back(static_cast<std::size_t>(n_) * nz_);
+    }
+
+    // Assemble (I - dt/2 L) and (I + dt/2 L) for one spatial cell, with
+    // L q = -(J_right - J_left)/width and shared face fluxes
+    // J_k = left*q_(k-1) + right*q_k. Then factor the implicit matrix.
+    Solver::System Solver::build_system(double divergence) const {
+        const double half_dt = 0.5 * dt_;
+        // dRg/dt = adiabatic_rate*Rg: expansion cools, compression heats.
+        const double adiabatic_rate = -divergence / 3.0;
+        // Rows of half_dt*L: sub-, main and super-diagonal.
+        std::vector<double> a(n_, 0.0), b(n_, 0.0), c(n_, 0.0);
+        for (int k = 1; k < n_; ++k) {
+            const double velocity = adiabatic_rate * faces_[k];
+            const double left = std::max(velocity, 0.0) + diff_left_[k];
+            const double right = std::min(velocity, 0.0) - diff_right_[k];
+            b[k - 1] -= half_dt * left / widths_[k - 1];
+            c[k - 1] -= half_dt * right / widths_[k - 1];
+            a[k] += half_dt * left / widths_[k];
+            b[k] += half_dt * right / widths_[k];
+        }
+        // Only the outgoing adiabatic velocity leaves through a boundary face;
+        // diffusion and incoming flux remain zero.
+        if (lower_boundary_ == Boundary::Outflow)
+            b[0] -= half_dt * (-std::min(adiabatic_rate * faces_[0], 0.0)) / widths_[0];
+        if (upper_boundary_ == Boundary::Outflow)
+            b[n_ - 1] -= half_dt * std::max(adiabatic_rate * faces_[n_], 0.0) / widths_[n_ - 1];
+
+        System system;
+        system.lower = a;
+        system.upper = c;
+        system.diagonal.resize(n_);
+        for (int k = 0; k < n_; ++k)
+            system.diagonal[k] = 1.0 + b[k];
+
+        // Thomas factors of I - half_dt*L: sub = -a, diag = 1 - b, super = -c.
+        system.sub.resize(n_);
+        system.cp.resize(n_);
+        system.inverse_pivot.resize(n_);
+        for (int k = 0; k < n_; ++k) {
+            system.sub[k] = -a[k];
+            const double pivot = (1.0 - b[k]) - (k > 0 ? system.sub[k] * system.cp[k - 1] : 0.0);
+            system.inverse_pivot[k] = 1.0 / pivot;
+            system.cp[k] = k + 1 < n_ ? -c[k] * system.inverse_pivot[k] : 0.0;
+        }
+        return system;
     }
 
     void Solver::advance(Field3D &q) {
-        const double half_dt = 0.5 * dt_;
         // Caller supplies a density matching the construction grids.
 #ifdef _OPENMP
         const int threads = std::min(omp_get_max_threads(), nR_);
         while (work_.size() < static_cast<std::size_t>(threads)) {
-            work_.emplace_back(n_);
+            work_.emplace_back(static_cast<std::size_t>(n_) * nz_);
         }
         #pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1)
 #endif
         for (int i = 0; i < nR_; ++i) {
 #ifdef _OPENMP
-            Workspace &work = work_[omp_get_thread_num()];
+            std::vector<double> &work = work_[omp_get_thread_num()];
 #else
-            Workspace &work = work_.front();
+            std::vector<double> &work = work_.front();
 #endif
-            auto &a = work.a;
-            auto &b = work.b;
-            auto &c = work.c;
-            auto &rhs = work.rhs;
-            for (int j = 0; j < nz_; ++j) {
-                // dRg/dt = adiabatic_rate*Rg: expansion cools, compression heats.
-                const double adiabatic_rate = -divergence_[static_cast<std::size_t>(i) * nz_ + j] / 3.0;
-                // Build the tridiagonal CN system for this spatial cell.
-                std::fill(a.begin(), a.end(), 0.0);
-                std::fill(b.begin(), b.end(), 1.0);
-                std::fill(c.begin(), c.end(), 0.0);
+            // Solve every z cell of a run together: z is contiguous in memory,
+            // so the inner loops are unit stride and vectorize.
+            for (const Run &run : runs_[i]) {
+                const System &sys = systems_[run.system];
+                const int j0 = run.begin, j1 = run.end;
+                // Explicit half step: rhs = (I + dt/2 L) q_old.
                 for (int k = 0; k < n_; ++k) {
-                    rhs[k] = q(k, i, j);
+                    double *rhs = work.data() + static_cast<std::size_t>(k) * nz_;
+                    const double *qc = &q(k, i, 0);
+                    const double d = sys.diagonal[k];
+                    for (int j = j0; j < j1; ++j)
+                        rhs[j] = d * qc[j];
+                    if (k > 0) {
+                        const double *qm = &q(k - 1, i, 0);
+                        const double l = sys.lower[k];
+                        for (int j = j0; j < j1; ++j)
+                            rhs[j] += l * qm[j];
+                    }
+                    if (k + 1 < n_) {
+                        const double *qp = &q(k + 1, i, 0);
+                        const double u = sys.upper[k];
+                        for (int j = j0; j < j1; ++j)
+                            rhs[j] += u * qp[j];
+                    }
                 }
-
-                // Shared face flux J_k = left*q_(k-1) + right*q_k.
-                // CN: (I - dt*L/2) q_new = (I + dt*L/2) q_old.
-                // Use each shared flux with opposite signs in adjoining cells.
-                for (int k = 1; k < n_; ++k) {
-                    const double velocity = adiabatic_rate * faces_[k];
-                    const double left = std::max(velocity, 0.0) + diff_left_[k];
-                    const double right = std::min(velocity, 0.0) - diff_right_[k];
-                    const double old_flux = left * q(k - 1, i, j) + right * q(k, i, j);
-                    b[k - 1] += half_dt * left / widths_[k - 1];
-                    c[k - 1] += half_dt * right / widths_[k - 1];
-                    a[k] -= half_dt * left / widths_[k];
-                    b[k] -= half_dt * right / widths_[k];
-                    rhs[k - 1] -= half_dt * old_flux / widths_[k - 1];
-                    rhs[k] += half_dt * old_flux / widths_[k];
+                // Forward elimination with cached factors.
+                for (int k = 0; k < n_; ++k) {
+                    double *y = work.data() + static_cast<std::size_t>(k) * nz_;
+                    const double ip = sys.inverse_pivot[k];
+                    if (k == 0) {
+                        for (int j = j0; j < j1; ++j)
+                            y[j] *= ip;
+                    } else {
+                        const double *ym = y - nz_;
+                        const double s = sys.sub[k];
+                        for (int j = j0; j < j1; ++j)
+                            y[j] = (y[j] - s * ym[j]) * ip;
+                    }
                 }
-                // Boundary contribution to Lq = -(J_right-J_left)/width.
-                // Only the outgoing adiabatic velocity contributes; diffusion
-                // and incoming flux remain zero. Apply the same CN rule at
-                // both ends: b -= dt*L/2, rhs += dt*L*q_old/2.
-                if (lower_boundary_ == Boundary::Outflow) {
-                    const double loss = half_dt * (-std::min(adiabatic_rate * faces_[0], 0.0)) / widths_[0];
-                    b[0] += loss;
-                    rhs[0] -= loss * q(0, i, j);
+                // Back substitution directly into the density.
+                {
+                    const double *y = work.data() + static_cast<std::size_t>(n_ - 1) * nz_;
+                    double *x = &q(n_ - 1, i, 0);
+                    for (int j = j0; j < j1; ++j)
+                        x[j] = y[j];
                 }
-                if (upper_boundary_ == Boundary::Outflow) {
-                    const double loss = half_dt * std::max(adiabatic_rate * faces_[n_], 0.0) / widths_[n_ - 1];
-                    b[n_ - 1] += loss;
-                    rhs[n_ - 1] -= loss * q(n_ - 1, i, j);
-                }
-
-                // Thomas elimination and back substitution, no allocations.
-                for (int k = 1; k < n_; ++k) {
-                    const double factor = a[k] / b[k - 1];
-                    b[k] -= factor * c[k - 1];
-                    rhs[k] -= factor * rhs[k - 1];
-                }
-                rhs[n_ - 1] /= b[n_ - 1];
                 for (int k = n_ - 2; k >= 0; --k) {
-                    rhs[k] = (rhs[k] - c[k] * rhs[k + 1]) / b[k];
-                }
-                for (int k = 0; k < n_; ++k) {
-                    q(k, i, j) = rhs[k];
+                    const double *y = work.data() + static_cast<std::size_t>(k) * nz_;
+                    double *x = &q(k, i, 0);
+                    const double *xp = &q(k + 1, i, 0);
+                    const double cp = sys.cp[k];
+                    for (int j = j0; j < j1; ++j)
+                        x[j] = y[j] - cp * xp[j];
                 }
             }
         }
