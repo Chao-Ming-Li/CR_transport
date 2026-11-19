@@ -30,7 +30,7 @@ namespace cr_nuclear {
         int nR_, nz_, nRg_, count_;
         double dt_;
         Field2D gas_;
-        Field3D source_;
+        std::vector<std::vector<double>> work_; // Per-thread [rigidity][z] production rows.
         std::vector<int> order_; // Selected field positions sorted in parent-to-daughter order.
         std::vector<double> destruction_; // [species][rigidity], cm^3/yr.
         std::vector<std::vector<Transfer>> transfers_; // Grouped by daughter.

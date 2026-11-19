@@ -12,7 +12,7 @@ namespace cr_nuclear {
 
     Solver::Solver(const SpatialGrid &grid, const RgGrid &Rg, const Field2D &gas, const std::vector<cross_section::Isotope> &isotopes, double dt, double helium_enhancement)
         : nR_(grid.nR()), nz_(grid.nz()), nRg_(Rg.size()), count_(static_cast<int>(isotopes.size())), dt_(dt), gas_(gas),
-          source_(grid, Rg), order_(count_), destruction_(count_ * nRg_), transfers_(count_) {
+          order_(count_), destruction_(count_ * nRg_), transfers_(count_) {
 
         // s,d index the selected fields; id,daughter_id index the cross-section table.
         // A selected position need not equal the corresponding table index.
@@ -52,6 +52,13 @@ namespace cr_nuclear {
                     }
                 }
             }
+        }
+
+        // Visit each parent row once in memory order when accumulating production.
+        for (std::vector<Transfer> &list : transfers_) {
+            std::stable_sort(list.begin(), list.end(), [](const Transfer &x, const Transfer &y) {
+                return x.parent != y.parent ? x.parent < y.parent : x.parent_bin < y.parent_bin;
+            });
         }
 
         // sigma is upper triangular in table order. This also accepts a caller's
@@ -94,27 +101,40 @@ namespace cr_nuclear {
             return;
         // Each radial row advances its complete parent-to-daughter chain.
         // Neither the reaction nor the rigidity remap couples spatial cells.
+        const std::size_t row_size = static_cast<std::size_t>(nRg_) * nz_;
+        int threads = 1;
 #ifdef _OPENMP
-        const int threads = std::min(omp_get_max_threads(), nR_);
+        threads = std::max(1, std::min(omp_get_max_threads(), nR_));
+#endif
+        while (work_.size() < static_cast<std::size_t>(threads))
+            work_.emplace_back(row_size);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1)
 #endif
         for (int i = 0; i < nR_; ++i) {
+#ifdef _OPENMP
+            double *__restrict production = work_[omp_get_thread_num()].data();
+#else
+            double *__restrict production = work_.front().data();
+#endif
+            const double *__restrict gas = &gas_(i, 0);
             for (const int s : order_) {
-                for (int k = 0; k < nRg_; ++k) {
-                    for (int j = 0; j < nz_; ++j) {
-                        source_(k, i, j) = 0.0;
-                    }
-                }
+                // Production without the gas factor: sum of rate*q_parent, per daughter bin.
+                std::fill(production, production + row_size, 0.0);
                 for (const Transfer &transfer : transfers_[s]) {
-                    for (int j = 0; j < nz_; ++j) {
-                        source_(transfer.daughter_bin, i, j) += gas_(i, j) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
-                    }
+                    double *__restrict target = production + static_cast<std::size_t>(transfer.daughter_bin) * nz_;
+                    const double *__restrict parent = &density[transfer.parent](transfer.parent_bin, i, 0);
+                    const double rate = transfer.rate;
+                    for (int j = 0; j < nz_; ++j)
+                        target[j] += rate * parent[j];
                 }
+                // Backward Euler with the already-updated parents as source.
                 for (int k = 0; k < nRg_; ++k) {
-                    for (int j = 0; j < nz_; ++j) {
-                        const double rate = gas_(i, j) * destruction_[s * nRg_ + k];
-                        density[s](k, i, j) = (density[s](k, i, j) + dt_ * source_(k, i, j)) / (1.0 + dt_ * rate);
-                    }
+                    double *__restrict q = &density[s](k, i, 0);
+                    const double *__restrict source = production + static_cast<std::size_t>(k) * nz_;
+                    const double dt_destruction = dt_ * destruction_[s * nRg_ + k];
+                    for (int j = 0; j < nz_; ++j)
+                        q[j] = (q[j] + dt_ * gas[j] * source[j]) / (1.0 + dt_destruction * gas[j]);
                 }
             }
         }
