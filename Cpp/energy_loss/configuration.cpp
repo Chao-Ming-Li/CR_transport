@@ -46,6 +46,7 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         // The stream try to read the value as the type defined for key values. If it succeeds, it will store it in the corresponding member variable. If it fails, it will set the failbit of the stream.
         std::istringstream number(value);
         if (key == "steps") number >> p.steps; 
+        else if (key == "advection_interval") number >> p.advection_interval;
         else if (key == "nR") number >> p.nR;
         else if (key == "nz") number >> p.nz;
         else if (key == "nRg") number >> p.nRg;
@@ -95,7 +96,7 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
     if (input.bad())
         throw std::runtime_error("Failed reading configuration: " + path.string());
     for (const char *key : {
-        "mode", "output_directory", "steps", "dt_yr", "source_weights",
+        "mode", "output_directory", "steps", "advection_interval", "dt_yr", "source_weights",
         "nR", "nz", "nRg", "R_max_kpc", "z_max_kpc", "Rg_min_GV", "Rg_max_GV",
         "D0_cm2_per_s", "delta", "vA_km_per_s", "wind_km_per_s",
         "nH_cm3", "helium_enhancement", "source_rate", "source_R_kpc",
@@ -112,6 +113,8 @@ void validate_model_parameters(const ModelParameters &p) {
     // Setup-only checks: prevent invalid grids and singular diffusion coefficients.
     if (p.steps < 0 || p.nR < 2 || p.nz < 2 || p.nRg < 1 || p.nRg == std::numeric_limits<int>::max())
         throw std::runtime_error("Require steps >= 0, nR,nz >= 2 and 1 <= nRg < INT_MAX");
+    if (p.advection_interval < 1)
+        throw std::runtime_error("Require advection_interval >= 1");
     if (!std::isfinite(p.dt_yr)) throw std::runtime_error("Nonfinite parameter: dt_yr");
     if (!std::isfinite(p.R_max_kpc)) throw std::runtime_error("Nonfinite parameter: R_max_kpc");
     if (!std::isfinite(p.z_max_kpc)) throw std::runtime_error("Nonfinite parameter: z_max_kpc");
@@ -145,6 +148,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "mode = " << p.mode << '\n';
     output << "output_directory = " << p.output_directory << '\n';
     output << "steps = " << p.steps << '\n';
+    output << "advection_interval = " << p.advection_interval << '\n';
     output << "nR = " << p.nR << '\n';
     output << "nz = " << p.nz << '\n';
     output << "nRg = " << p.nRg << '\n';
@@ -178,7 +182,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
 void write_run_parameters(const std::filesystem::path &path, const ModelParameters &p, const std::vector<cross_section::Isotope> &isotopes, double D0, const CFLNumbers &cfl) {
     std::ofstream parameters(path);
     parameters << std::setprecision(17)
-               << "mode=" << p.mode << "\nsteps=" << p.steps << "\ndt_yr=" << p.dt_yr << "\ntime_yr=" << p.steps * p.dt_yr
+               << "mode=" << p.mode << "\nsteps=" << p.steps << "\ndt_yr=" << p.dt_yr << "\nadvection_interval=" << p.advection_interval << "\ntime_yr=" << p.steps * p.dt_yr
                << "\nD0_cm2_per_s_at_1GV=" << p.D0_cm2_per_s
                << "\nD0_kpc2_per_yr_at_1GV=" << D0 << "\ndelta=" << p.delta << "\nvA_km_per_s=" << p.vA_km_per_s
                << "\nnH_cm-3=" << p.nH_cm3 << "\nhelium_enhancement=" << p.helium_enhancement << "\nsource_rate=" << p.source_rate
@@ -339,12 +343,13 @@ CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &gr
             cfl.nuclear_loss = std::max(cfl.nuclear_loss, loss);
         }
     }
-    cfl.advection = p.dt_yr * max_outflow_rate;
+    // Advection runs with the longer subcycled timestep advection_interval*dt_yr.
+    cfl.advection = p.advection_interval * p.dt_yr * max_outflow_rate;
     if (!std::isfinite(cfl.advection) || cfl.advection > cfl.advection_limit) {
         std::ostringstream message;
         message << std::setprecision(17) << "Advection CFL = " << cfl.advection
                 << " exceeds " << cfl.advection_limit
-                << "; require dt_yr <= " << cfl.advection_limit / max_outflow_rate;
+                << "; require advection_interval*dt_yr <= " << cfl.advection_limit / max_outflow_rate;
         throw std::runtime_error(message.str());
     }
     return cfl;

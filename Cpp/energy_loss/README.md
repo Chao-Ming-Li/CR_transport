@@ -141,6 +141,12 @@ dt_yr = 10000
 output_directory = output/oxygen_carbon_boron
 ```
 
+`advection_interval = N` 表示每 N 步做一次步长为 N·dt_yr 的空间对流（1 为每步对流）；
+若 steps 不是 N 的整数倍，最后一步补做剩余部分。对流 CFL 检查使用 N·dt_yr。
+这会引入额外的分裂误差：默认质子模型演化到 5e7 yr 时，N=10 和 N=100 相对 N=1
+的最大差异约为 1e-3 和 1e-2（同一模型 dt=1e4 与 5e3 的差异约 2e-4），运行时间约减少 40%。
+修改 N 后需要检查收敛。
+
 `source_weights` 与所选核素逐项对应，零表示无直接注入。改变 `mode` 时需同步修改
 权重。全部配置项均须填写；`configuration.hpp` 仅声明参数类型。缺失参数、未知参数、
 重复参数、不合法数值以及核素/权重数量不匹配会报错。

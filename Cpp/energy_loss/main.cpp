@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <iostream>
 #include <string>
 #include <stdexcept>
@@ -54,7 +55,13 @@ int run_model(int argc, char **argv) {
     const CFLNumbers cfl = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes);
 
     // Cache the fixed grids, coefficients and timestep in each solver.
-    cr_advection::Solver advection(grid, vR, vZ, dt);
+    // Advection is subcycled: one step of interval*dt every interval steps,
+    // plus one shorter step at the end when steps is not a multiple of interval.
+    const int advection_interval = settings.advection_interval;
+    cr_advection::Solver advection(grid, vR, vZ, advection_interval * dt);
+    std::optional<cr_advection::Solver> final_advection;
+    if (steps % advection_interval != 0)
+        final_advection.emplace(grid, vR, vZ, (steps % advection_interval) * dt);
     cr_diffusion::Solver diffusion(grid, Rg, model, dt);
     cr_momentum::Solver momentum(grid, Rg, vR, vZ, model, dt, cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
     cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt, helium_enhancement);
@@ -70,6 +77,10 @@ int run_model(int argc, char **argv) {
     const int source_threads = std::min(omp_get_max_threads(), nrigidity);
 #endif
     for (int step = 0; step < steps; ++step) {
+        const bool interval_end = (step + 1) % advection_interval == 0;
+        cr_advection::Solver *advection_now = !evolve_advection ? nullptr
+            : interval_end ? &advection
+            : step + 1 == steps ? &*final_advection : nullptr;
         for (int s = 0; s < count; ++s) {
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) num_threads(source_threads) if(source_threads > 1)
@@ -82,8 +93,8 @@ int run_model(int argc, char **argv) {
                 }
             }
             diffusion.advance(density[s]);
-            if (evolve_advection) {
-                advection.advance(density[s]);
+            if (advection_now) {
+                advection_now->advance(density[s]);
             }
             if (evolve_momentum) {
                 momentum.advance(density[s]);

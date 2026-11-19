@@ -13,6 +13,7 @@ struct ModelParameters {
     std::string mode;
     std::string output_directory;
     int steps;
+    int advection_interval; // Advect once every N steps with timestep N*dt_yr.
     int nR;
     int nz;
     int nRg;
