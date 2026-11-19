@@ -35,7 +35,7 @@ namespace cr_advection {
 
 
     Solver::Solver(const SpatialGrid &grid, const Field2D &vR, const Field2D &vZ, double dt, const Options &options)
-        : grid_(grid), options_(options), vR_(vR), vZ_(vZ), dt_(dt) {
+        : grid_(grid), options_(options), vR_(vR), vZ_(vZ), dt_(dt), radial_active_(false), vertical_active_(false) {
         work_.emplace_back(grid);
         if (!vR.matches(grid, Field2D::Location::RadialFace) || !vZ.matches(grid, Field2D::Location::VerticalFace))
             throw std::invalid_argument("Advection velocities must match the grid");
@@ -49,91 +49,159 @@ namespace cr_advection {
             if (!std::isfinite(v))
                 throw std::invalid_argument("Vertical velocity must be finite");
         }
+        // Faces with zero velocity carry zero flux, so a direction whose
+        // velocity vanishes on every physical face can be skipped exactly.
+        for (int i = 1; i <= grid.nR(); ++i)
+            for (int j = 0; j < grid.nz(); ++j)
+                radial_active_ = radial_active_ || vR_(i, j) != 0.0;
+        for (int i = 0; i < grid.nR(); ++i)
+            for (int j = 1; j <= grid.nz(); ++j)
+                vertical_active_ = vertical_active_ || vZ_(i, j) != 0.0;
+
+        // Reconstruction coordinates include two ghost layers: radial volume
+        // centroids (reflected across boundaries) and z cell centers.
+        const auto build = [](AxisGeometry &geometry, int n, auto coordinate, auto face) {
+            for (AxisGeometry::Side *side : {&geometry.positive, &geometry.negative}) {
+                side->inverse_left.assign(n + 1, 0.0);
+                side->inverse_right.assign(n + 1, 0.0);
+                side->inverse_central.assign(n + 1, 0.0);
+                side->offset.assign(n + 1, 0.0);
+            }
+            for (int f = 1; f <= n; ++f) {
+                for (int positive = 0; positive < 2; ++positive) {
+                    AxisGeometry::Side &side = positive ? geometry.positive : geometry.negative;
+                    const int cell = positive ? f - 1 : f;
+                    const double xc = coordinate(cell), xl = coordinate(cell - 1), xr = coordinate(cell + 1);
+                    side.inverse_left[f] = 1.0 / (xc - xl);
+                    side.inverse_right[f] = 1.0 / (xr - xc);
+                    side.inverse_central[f] = 1.0 / (xr - xl);
+                    side.offset[f] = face(f) - xc;
+                }
+            }
+        };
+        build(radial_geometry_, grid.nR(), [&](int i) { return grid.radial_centroid(i); }, [&](int f) { return grid.R().face(f); });
+        build(vertical_geometry_, grid.nz(), [&](int j) { return grid.z().center(j); }, [&](int f) { return grid.z().face(f); });
+        radial_face_.resize(grid.nR() + 1);
+        for (int i = 0; i <= grid.nR(); ++i)
+            radial_face_[i] = grid.R().face(i);
+        inverse_radial_volume_.resize(grid.nR());
+        for (int i = 0; i < grid.nR(); ++i)
+            inverse_radial_volume_[i] = 1.0 / (grid.R().center(i) * grid.R().width(i));
+        inverse_vertical_width_.resize(grid.nz());
+        for (int j = 0; j < grid.nz(); ++j)
+            inverse_vertical_width_[j] = 1.0 / grid.z().width(j);
     }
 
     namespace {
 
-        double limited_slope(double left, double center, double right, Limiter limiter) {
+        template <Limiter L>
+        inline double limited_slope(double left, double center, double right) {
             if (!((left > 0 && right > 0) || (left < 0 && right < 0)))
                 return 0.0;
             const double small = std::min(std::abs(left), std::abs(right));
             const double large = std::max(std::abs(left), std::abs(right));
-            switch (limiter) {
-                case Limiter::Minmod:
-                    return std::copysign(small, left);
-                case Limiter::VanLeer:
-                    return std::copysign(small * (2.0 / (1.0 + small / large)), left);
-                case Limiter::MC:
-                    return std::copysign(std::min(2.0 * small, std::abs(center)), left);
-            }
-            throw std::logic_error("Unexpected slope limiter");
+            if constexpr (L == Limiter::Minmod)
+                return std::copysign(small, left);
+            else if constexpr (L == Limiter::VanLeer)
+                return std::copysign(small * (2.0 / (1.0 + small / large)), left);
+            else
+                return std::copysign(std::min(2.0 * small, std::abs(center)), left);
         }
 
-        // Reconstruct from the upwind cell's volume centroid to the requested face.
-        // The same implementation handles R and z, including two ghost-cell layers.
-        double face_value(const Field2D &n, const SpatialGrid &g, const Options &opt, bool radial, int face, int transverse, double velocity) {
-            const int cell = velocity >= 0 ? face - 1 : face;
-            const double center_value = radial ? n(cell, transverse) : n(transverse, cell);
-            if (opt.reconstruction == Reconstruction::Constant)
-                return center_value;
-
-            const double left_value = radial ? n(cell - 1, transverse) : n(transverse, cell - 1);
-            const double right_value = radial ? n(cell + 1, transverse) : n(transverse, cell + 1);
-            const double xc = radial ? g.radial_centroid(cell) : g.z().center(cell);
-            const double xl = radial ? g.radial_centroid(cell - 1) : g.z().center(cell - 1);
-            const double xr = radial ? g.radial_centroid(cell + 1) : g.z().center(cell + 1);
-            const double xf = radial ? g.R().face(face) : g.z().face(face);
-            const double dl = xc - xl;
-            const double dr = xr - xc;
-            const double sl = (center_value - left_value) / dl;
-            const double sr = (right_value - center_value) / dr;
-            const double sc = (right_value - left_value) / (dl + dr);
-            const double reconstructed = center_value + limited_slope(sl, sc, sr, opt.limiter) * (xf - xc);
-
-            // Limit the face state to adjacent cell averages to avoid overshoots.
-            const double neighbor = velocity >= 0 ? right_value : left_value;
+        // Upwind-cell PLM reconstruction at a face from three neighboring cell
+        // averages, limited to the range of the two cells sharing the face.
+        template <Limiter L>
+        inline double plm_face(double left_value, double center_value, double right_value, double inverse_left, double inverse_right, double inverse_central, double offset, bool positive) {
+            const double sl = (center_value - left_value) * inverse_left;
+            const double sr = (right_value - center_value) * inverse_right;
+            const double sc = (right_value - left_value) * inverse_central;
+            const double reconstructed = center_value + limited_slope<L>(sl, sc, sr) * offset;
+            const double neighbor = positive ? right_value : left_value;
             return std::clamp(reconstructed, std::min(center_value, neighbor), std::max(center_value, neighbor));
-        }
-
-        // Return L(n), not a complete Euler update. Compute each shared face once.
-        void spatial_operator(Field2D &n, Field2D &rhs, Field2D &fr, Field2D &fz, const Field2D &vr, const Field2D &vz, const SpatialGrid &g, const Options &opt, bool radial, bool vertical) {
-            apply_boundary_conditions(n);
-            if (radial) {
-                // Radial faces: 1..nR, including the outer face Rf[nR].
-                // Exclude Rf[0], where the inner boundary flux is zero.
-                // Vertical indexes of radial faces: 0..nz-1.
-                for (int i = 1; i <= g.nR(); ++i) {
-                    for (int j = 0; j < g.nz(); ++j) {
-                        fr(i, j) = g.R().face(i) * vr(i, j) * face_value(n, g, opt, true, i, j, vr(i, j));
-                    }
-                }
-            }
-            if (vertical) {
-                for (int i = 0; i < g.nR(); ++i) {
-                    for (int j = 1; j <= g.nz(); ++j) {
-                        fz(i, j) = vz(i, j) * face_value(n, g, opt, false, j, i, vz(i, j));
-                    }
-                }
-            }
-            for (int i = 0; i < g.nR(); ++i) {
-                for (int j = 0; j < g.nz(); ++j) {
-                    rhs(i, j) = 0.0;
-                    if (radial)
-                        rhs(i, j) -= (fr(i + 1, j) - fr(i, j)) / (g.R().center(i) * g.R().width(i));
-                    if (vertical)
-                        rhs(i, j) -= (fz(i, j + 1) - fz(i, j)) / g.z().width(j);
-                }
-            }
         }
 
     } // namespace
 
+    // Return L(n) in work.rhs, not a complete Euler update. Compute each shared face once.
+    // L is ignored for constant reconstruction.
+    template <Limiter L>
+    void Solver::spatial_operator(Field2D &n, Workspace &work, bool radial, bool vertical) const {
+        const SpatialGrid &g = grid_;
+        const bool constant = options_.reconstruction == Reconstruction::Constant;
+        Field2D &fr = work.fr, &fz = work.fz, &rhs = work.rhs;
+        apply_boundary_conditions(n);
+        if (radial) {
+            // Radial faces: 1..nR, including the outer face Rf[nR].
+            // Exclude Rf[0], where the inner boundary flux is zero.
+            // Vertical indexes of radial faces: 0..nz-1.
+            const AxisGeometry &geo = radial_geometry_;
+            for (int i = 1; i <= g.nR(); ++i) {
+                const double face = radial_face_[i];
+                for (int j = 0; j < g.nz(); ++j) {
+                    const double v = vR_(i, j);
+                    const bool positive = v >= 0;
+                    const int cell = positive ? i - 1 : i;
+                    double value = n(cell, j);
+                    if (!constant) {
+                        const AxisGeometry::Side &s = positive ? geo.positive : geo.negative;
+                        value = plm_face<L>(n(cell - 1, j), value, n(cell + 1, j), s.inverse_left[i], s.inverse_right[i], s.inverse_central[i], s.offset[i], positive);
+                    }
+                    fr(i, j) = face * v * value;
+                }
+            }
+        }
+        if (vertical) {
+            const AxisGeometry &geo = vertical_geometry_;
+            for (int i = 0; i < g.nR(); ++i) {
+                const double *row = &n(i, 0);
+                const double *vz = &vZ_(i, 0);
+                double *flux = &fz(i, 0);
+                for (int j = 1; j <= g.nz(); ++j) {
+                    const double v = vz[j];
+                    const bool positive = v >= 0;
+                    const int cell = positive ? j - 1 : j;
+                    double value = row[cell];
+                    if (!constant) {
+                        const AxisGeometry::Side &s = positive ? geo.positive : geo.negative;
+                        value = plm_face<L>(row[cell - 1], value, row[cell + 1], s.inverse_left[j], s.inverse_right[j], s.inverse_central[j], s.offset[j], positive);
+                    }
+                    flux[j] = v * value;
+                }
+            }
+        }
+        for (int i = 0; i < g.nR(); ++i) {
+            const double inverse_volume = inverse_radial_volume_[i];
+            double *out = &rhs(i, 0);
+            const double *fr_lower = &fr(i, 0), *fr_upper = &fr(i + 1, 0), *flux = &fz(i, 0);
+            for (int j = 0; j < g.nz(); ++j) {
+                double value = 0.0;
+                if (radial)
+                    value -= (fr_upper[j] - fr_lower[j]) * inverse_volume;
+                if (vertical)
+                    value -= (flux[j + 1] - flux[j]) * inverse_vertical_width_[j];
+                out[j] = value;
+            }
+        }
+    }
+
     // Euler stage: n <- n + dt * L(n), for the selected directions.
     void Solver::euler_step(Workspace &work, bool radial, bool vertical) {
-        spatial_operator(work.stage, work.rhs, work.fr, work.fz, vR_, vZ_, grid_, options_, radial, vertical);
+        radial = radial && radial_active_;
+        vertical = vertical && vertical_active_;
+        if (!radial && !vertical) {
+            apply_boundary_conditions(work.stage);
+            return;
+        }
+        switch (options_.limiter) {
+            case Limiter::Minmod: spatial_operator<Limiter::Minmod>(work.stage, work, radial, vertical); break;
+            case Limiter::VanLeer: spatial_operator<Limiter::VanLeer>(work.stage, work, radial, vertical); break;
+            case Limiter::MC: spatial_operator<Limiter::MC>(work.stage, work, radial, vertical); break;
+        }
         for (int i = 0; i < grid_.nR(); ++i) {
+            double *stage = &work.stage(i, 0);
+            const double *rhs = &work.rhs(i, 0);
             for (int j = 0; j < grid_.nz(); ++j) {
-                work.stage(i, j) += dt_ * work.rhs(i, j);
+                stage[j] += dt_ * rhs[j];
             }
         }
     }

@@ -45,12 +45,26 @@ namespace cr_advection {
             explicit Workspace(const SpatialGrid &grid);
             Field2D stage, rhs, fr, fz, plane;
         };
+        // Fixed PLM geometry for one axis, indexed by face. For each upwind
+        // direction: inverse left/right/central spacings around the upwind
+        // cell and the offset from its reconstruction point to the face.
+        struct AxisGeometry {
+            struct Side {
+                std::vector<double> inverse_left, inverse_right, inverse_central, offset;
+            };
+            Side positive, negative; // velocity >= 0 and velocity < 0.
+        };
         void advance_plane(Field2D &density, Workspace &work);
         void euler_step(Workspace &work, bool radial, bool vertical);
+        template <Limiter L>
+        void spatial_operator(Field2D &n, Workspace &work, bool radial, bool vertical) const;
         SpatialGrid grid_;
         Options options_;
         Field2D vR_, vZ_;
         double dt_;
+        bool radial_active_, vertical_active_; // False when that velocity vanishes everywhere.
+        AxisGeometry radial_geometry_, vertical_geometry_;
+        std::vector<double> radial_face_, inverse_radial_volume_, inverse_vertical_width_;
         std::vector<Workspace> work_;
     };
 
