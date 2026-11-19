@@ -40,6 +40,26 @@ namespace cr_advection {
         void advance(Field2D &density);
         void advance(Field3D &density);
 
+        // Plain copies of every cached coefficient used by advance(), for other
+        // backends (CUDA). Arrays are indexed by face f, size n+1; entry 0 unused.
+        // Velocities keep the Field2D storage layout, including ghosts.
+        struct Tables {
+            int nR, nz;
+            double dt;
+            Options options;
+            bool radial_active, vertical_active;
+            struct Side {
+                std::vector<double> inverse_left, inverse_right, inverse_central, offset;
+            };
+            Side radial_positive, radial_negative, vertical_positive, vertical_negative;
+            std::vector<double> radial_face;            // R faces, size nR+1.
+            std::vector<double> inverse_radial_volume;  // 1/(R_center*width), size nR.
+            std::vector<double> inverse_vertical_width; // 1/dz, size nz.
+            std::vector<double> vR, vZ;                 // Field2D data with ghosts.
+            int vR_stride, vZ_stride;                   // Row length (z samples + 2*NG).
+        };
+        Tables tables() const;
+
     private:
         struct Workspace {
             explicit Workspace(const SpatialGrid &grid);
@@ -90,6 +110,18 @@ namespace cr_diffusion {
         Solver(const SpatialGrid &grid, const RgGrid &Rg, const DiffusionModel &model, double dt);
         void advance(Field2D &density);
         void advance(Field3D &density);
+
+        // Plain copies of the cached ADI coefficients, for other backends (CUDA).
+        // Per rigidity bin k: radial arrays [k*nR + i], vertical arrays [k*nz + j].
+        // A uniform-D solver reports nrigidity = 1 and uniform = true.
+        struct Tables {
+            int nR, nz, nrigidity;
+            bool uniform;
+            double half_dt;
+            std::vector<double> radial_lower, radial_upper, radial_a, radial_cp, radial_inverse_pivot;
+            std::vector<double> vertical_lower, vertical_upper, vertical_a, vertical_cp, vertical_inverse_pivot;
+        };
+        Tables tables() const;
 
     private:
         struct Axis {

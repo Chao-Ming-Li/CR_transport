@@ -126,7 +126,7 @@ Status values: `–` not started, `written`, `compiles`, `pass`, `fail (see note
 
 | # | Step | Written | Compiles on 3090 | Tests on 3090 | Commit |
 |---|---|---|---|---|---|
-| 1 | CPU solvers: `const` export methods for coefficient tables; CPU tests still pass | – | n/a | n/a (CPU) | |
+| 1 | CPU solvers: `const` export methods for coefficient tables; CPU tests still pass | written | n/a | pass (CPU, Mac) | see git log |
 | 2 | `cuda_check.cuh`, `DeviceBuffer`, `gpu_tables.hpp`; Makefile `cuda` / `test-cuda` targets; trivial upload/download round-trip test | – | – | – | |
 | 3 | Source injection kernel + test | – | – | – | |
 | 4 | Diffusion R and z sweep kernels + one-step and 20-step tests | – | – | – | |
@@ -172,3 +172,19 @@ For step 8 and later, also run:
 ## Notes
 
 (Record failures, compiler errors, surprises and decisions taken during the port here, newest first.)
+
+- **Step 1 (2026-11-19).** Each solver has `Tables tables() const` returning plain
+  `std::vector`s: `cr_diffusion`, `cr_advection`, `cr_momentum` and `cr_nuclear` `::Solver::Tables`.
+  - Nuclear transfers are exported in CSR form by (daughter, daughter bin), keeping the
+    CPU accumulation order, so the GPU sums round identically.
+  - New `test_tables.cpp` (in `make test`) rebuilds every operator from the tables alone,
+    with the per-line / per-cell loops planned for the kernels, and matches the CPU solvers
+    to < 1e-14. It covers:
+    - rigidity-dependent and uniform diffusion
+    - 36 advection scheme/wind cases
+    - momentum with outflow boundaries and several systems
+    - the full network and a reordered subset with nonuniform gas
+  - Perturbing a coefficient by 1e-6 or less makes it fail, so it is sensitive.
+  - Use `test_tables.cpp` as the line-by-line template when writing the kernels in steps 3–7.
+  - Advection flux arrays in the reference: `fr[i*nz + j]` (faces i = 0..nR) and
+    `fz[i*(nz+1) + j]` (faces j = 0..nz).

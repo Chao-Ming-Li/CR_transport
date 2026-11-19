@@ -103,6 +103,28 @@ namespace cr_momentum {
         return system;
     }
 
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = nR_;
+        t.nz = nz_;
+        t.n = n_;
+        t.nsystems = static_cast<int>(systems_.size());
+        for (const System &s : systems_) {
+            t.lower.insert(t.lower.end(), s.lower.begin(), s.lower.end());
+            t.diagonal.insert(t.diagonal.end(), s.diagonal.begin(), s.diagonal.end());
+            t.upper.insert(t.upper.end(), s.upper.begin(), s.upper.end());
+            t.sub.insert(t.sub.end(), s.sub.begin(), s.sub.end());
+            t.cp.insert(t.cp.end(), s.cp.begin(), s.cp.end());
+            t.inverse_pivot.insert(t.inverse_pivot.end(), s.inverse_pivot.begin(), s.inverse_pivot.end());
+        }
+        t.cell_system.assign(static_cast<std::size_t>(nR_) * nz_, 0);
+        for (int i = 0; i < nR_; ++i)
+            for (const Run &run : runs_[i])
+                for (int j = run.begin; j < run.end; ++j)
+                    t.cell_system[static_cast<std::size_t>(i) * nz_ + j] = run.system;
+        return t;
+    }
+
     void Solver::advance(Field3D &q) {
         // Caller supplies a density matching the construction grids.
 #ifdef _OPENMP

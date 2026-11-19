@@ -96,6 +96,42 @@ namespace cr_nuclear {
         }
     }
 
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = nR_;
+        t.nz = nz_;
+        t.nRg = nRg_;
+        t.count = count_;
+        t.dt = dt_;
+        t.order = order_;
+        t.destruction = destruction_;
+        t.gas.resize(static_cast<std::size_t>(nR_) * nz_);
+        for (int i = 0; i < nR_; ++i)
+            for (int j = 0; j < nz_; ++j)
+                t.gas[static_cast<std::size_t>(i) * nz_ + j] = gas_(i, j);
+        // Stable bucketing by daughter bin keeps advance()'s accumulation order.
+        t.offsets.assign(static_cast<std::size_t>(count_) * nRg_ + 1, 0);
+        for (int s = 0; s < count_; ++s)
+            for (const Transfer &transfer : transfers_[s])
+                ++t.offsets[static_cast<std::size_t>(s) * nRg_ + transfer.daughter_bin + 1];
+        for (std::size_t b = 1; b < t.offsets.size(); ++b)
+            t.offsets[b] += t.offsets[b - 1];
+        const std::size_t total = static_cast<std::size_t>(t.offsets.back());
+        t.parent.resize(total);
+        t.parent_bin.resize(total);
+        t.rate.resize(total);
+        std::vector<int> next(t.offsets.begin(), t.offsets.end() - 1);
+        for (int s = 0; s < count_; ++s) {
+            for (const Transfer &transfer : transfers_[s]) {
+                const int slot = next[static_cast<std::size_t>(s) * nRg_ + transfer.daughter_bin]++;
+                t.parent[slot] = transfer.parent;
+                t.parent_bin[slot] = transfer.parent_bin;
+                t.rate[slot] = transfer.rate;
+            }
+        }
+        return t;
+    }
+
     void Solver::advance(std::vector<Field3D> &density) {
         if (dt_ == 0.0)
             return;

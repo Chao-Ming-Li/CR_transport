@@ -26,6 +26,16 @@ namespace cr_momentum {
         // Updates physical spatial cells only; spatial ghosts are untouched.
         void advance(Field3D &q);
 
+        // Plain copies of the cached CN systems, for other backends (CUDA).
+        // System arrays are [system*n + k]; cell_system is [i*nz + j].
+        struct Tables {
+            int nR, nz, n, nsystems;
+            std::vector<double> lower, diagonal, upper; // Explicit (I + dt/2 L) rows.
+            std::vector<double> sub, cp, inverse_pivot; // Thomas factors of (I - dt/2 L).
+            std::vector<int> cell_system;
+        };
+        Tables tables() const;
+
     private:
         int nR_, nz_, n_;
         double dt_;

@@ -12,7 +12,7 @@ endif
 
 SOURCES = configuration.cpp field.cpp initialization.cpp spatial_solver.cpp momentum_solver.cpp nuclear_solver.cpp
 HEADERS = configuration.hpp field.hpp initialization.hpp spatial_solver.hpp momentum_solver.hpp nuclear_solver.hpp cross_section.hpp
-TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear
+TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear test_tables
 
 .PHONY: all openmp test test-openmp clean
 all: cr_solver
@@ -39,6 +39,7 @@ test: $(TESTS)
 	./test_momentum
 	./test_diffusion_model
 	./test_nuclear
+	./test_tables
 
 clean:
 	rm -f cr_solver cr_solver_omp $(TESTS) $(addsuffix _omp,$(TESTS))

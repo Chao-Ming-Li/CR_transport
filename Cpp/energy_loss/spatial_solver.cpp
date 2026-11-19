@@ -206,6 +206,34 @@ namespace cr_advection {
         }
     }
 
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = grid_.nR();
+        t.nz = grid_.nz();
+        t.dt = dt_;
+        t.options = options_;
+        t.radial_active = radial_active_;
+        t.vertical_active = vertical_active_;
+        const auto copy = [](const AxisGeometry::Side &from, Tables::Side &to) {
+            to.inverse_left = from.inverse_left;
+            to.inverse_right = from.inverse_right;
+            to.inverse_central = from.inverse_central;
+            to.offset = from.offset;
+        };
+        copy(radial_geometry_.positive, t.radial_positive);
+        copy(radial_geometry_.negative, t.radial_negative);
+        copy(vertical_geometry_.positive, t.vertical_positive);
+        copy(vertical_geometry_.negative, t.vertical_negative);
+        t.radial_face = radial_face_;
+        t.inverse_radial_volume = inverse_radial_volume_;
+        t.inverse_vertical_width = inverse_vertical_width_;
+        t.vR = vR_.data;
+        t.vZ = vZ_.data;
+        t.vR_stride = vR_.nz() + 2 * Field2D::NG;
+        t.vZ_stride = vZ_.nz() + 2 * Field2D::NG;
+        return t;
+    }
+
     void Solver::advance(Field2D &density) {
         if (!density.matches(grid_, Field2D::Location::Centroid))
             throw std::invalid_argument("Advection density must match the grid");
@@ -338,6 +366,30 @@ namespace cr_diffusion {
             initialize_axis(rigidity_radial_[k], D, true);
             initialize_axis(rigidity_vertical_[k], D, false);
         }
+    }
+
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = grid_.nR();
+        t.nz = grid_.nz();
+        t.uniform = rigidity_radial_.empty();
+        t.nrigidity = t.uniform ? 1 : static_cast<int>(rigidity_radial_.size());
+        t.half_dt = half_dt_;
+        for (int k = 0; k < t.nrigidity; ++k) {
+            const Axis &r = t.uniform ? radial_ : rigidity_radial_[k];
+            const Axis &z = t.uniform ? vertical_ : rigidity_vertical_[k];
+            t.radial_lower.insert(t.radial_lower.end(), r.lower.begin(), r.lower.end());
+            t.radial_upper.insert(t.radial_upper.end(), r.upper.begin(), r.upper.end());
+            t.radial_a.insert(t.radial_a.end(), r.a.begin(), r.a.end());
+            t.radial_cp.insert(t.radial_cp.end(), r.cp.begin(), r.cp.end());
+            t.radial_inverse_pivot.insert(t.radial_inverse_pivot.end(), r.inverse_pivot.begin(), r.inverse_pivot.end());
+            t.vertical_lower.insert(t.vertical_lower.end(), z.lower.begin(), z.lower.end());
+            t.vertical_upper.insert(t.vertical_upper.end(), z.upper.begin(), z.upper.end());
+            t.vertical_a.insert(t.vertical_a.end(), z.a.begin(), z.a.end());
+            t.vertical_cp.insert(t.vertical_cp.end(), z.cp.begin(), z.cp.end());
+            t.vertical_inverse_pivot.insert(t.vertical_inverse_pivot.end(), z.inverse_pivot.begin(), z.inverse_pivot.end());
+        }
+        return t;
     }
 
     void Solver::advance(Field2D &density) {

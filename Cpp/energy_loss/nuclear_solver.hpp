@@ -21,6 +21,22 @@ namespace cr_nuclear {
         // in q/yr. Output fields must be separate from density and each other.
         void calculate_terms(const std::vector<Field3D> &density, std::vector<Field3D> &production, std::vector<Field3D> &loss) const;
 
+        // Plain copies of the cached reaction data, for other backends (CUDA).
+        // Transfers are in CSR form by (daughter species, daughter bin): entries
+        // offsets[s*nRg + k] .. offsets[s*nRg + k + 1]. Within a bin they keep the
+        // order advance() accumulates them in, so sums round identically.
+        struct Tables {
+            int nR, nz, nRg, count;
+            double dt;
+            std::vector<int> order;           // Update order of selected species.
+            std::vector<double> destruction;  // [s*nRg + k], cm^3/yr.
+            std::vector<double> gas;          // [i*nz + j], cm^-3, physical cells only.
+            std::vector<int> offsets;         // Size count*nRg + 1.
+            std::vector<int> parent, parent_bin;
+            std::vector<double> rate;         // cm^3/yr.
+        };
+        Tables tables() const;
+
     private:
         struct Transfer {
             int parent; // Position in the selected isotope list.
