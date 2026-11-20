@@ -30,14 +30,16 @@ namespace cr_momentum {
         int nR_, nz_, n_;
         double dt_;
         Boundary lower_boundary_, upper_boundary_;
-        std::vector<double> divergence_; // [R][z], in yr^-1.
-        std::vector<double> faces_, widths_; // Rigidity faces and linear bin widths, GV.
-        std::vector<double> diff_left_, diff_right_; // Interior diffusive face-flux coefficients.
-        struct Workspace {
-            explicit Workspace(int n) : a(n), b(n), c(n), rhs(n) {}
-            std::vector<double> a, b, c, rhs;
+        struct System {
+            explicit System(int n) : left(n), right(n), multiplier(n), upper(n), inverse_pivot(n) {}
+            std::vector<double> left, right, multiplier, upper, inverse_pivot;
+            double lower_loss = 0, upper_loss = 0;
         };
-        std::vector<Workspace> work_;
+        std::vector<System> systems_;
+        std::vector<std::size_t> cell_system_;
+        std::vector<double> faces_, widths_, diff_left_, diff_right_;
+        System build_system(double rate) const;
+        std::vector<std::vector<double>> work_;
     };
 
 } // namespace cr_momentum
