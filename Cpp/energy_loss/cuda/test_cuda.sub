@@ -1,0 +1,24 @@
+# GPU test job. From Cpp/energy_loss, after `make cuda` on the login node:
+#   condor_submit cuda/test_cuda.sub
+#   condor_q                             (wait until the job leaves the queue)
+#   cat cuda/logs/test_cuda.*.out cuda/logs/test_cuda.*.err
+# The binary links the CUDA runtime statically, so the GPU node needs only the driver.
+universe                = vanilla
+executable              = cuda/gpu_job.sh
+arguments               = test_cuda
+transfer_input_files    = test_cuda
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+
+request_gpus   = 1
+# Any Ampere card: RTX 3090 (8.6) or A100 (8.0). Use "Capability == 8.6" to
+# force a 3090. Needs HTCondor >= 9.8; on older pools use instead:
+#   requirements = (CUDACapability >= 8.0)
+require_gpus   = Capability >= 8.0
+request_cpus   = 1
+request_memory = 2 GB
+
+output = cuda/logs/test_cuda.$(Cluster).out
+error  = cuda/logs/test_cuda.$(Cluster).err
+log    = cuda/logs/test_cuda.$(Cluster).log
+queue

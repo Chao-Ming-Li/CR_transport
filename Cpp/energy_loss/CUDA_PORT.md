@@ -1,7 +1,7 @@
 # CUDA port plan
 
 Status file for porting the time loop of `cr_solver` to an NVIDIA GPU
-(target: RTX 3090, compute capability 8.6). Update the checklist in the same
+(target: RTX 3090, compute capability 8.6; the same pool also has an A100, 8.0). Update the checklist in the same
 commit as the work it describes. A new session, a different agent, or a person
 should be able to resume from this file plus `git log` alone.
 
@@ -84,8 +84,13 @@ arithmetic, not by memory bandwidth. One step is ~0.9 GFLOP and moves 0.4–1 GB
 Cpp/energy_loss/
   CUDA_PORT.md            this file
   cuda/
-    cuda_check.cuh        CUDA_CHECK macro, DeviceBuffer<T> (RAII device array)
-    gpu_tables.hpp        plain structs for the exported coefficient tables (host-only C++)
+    cuda_check.cuh        CUDA_CHECK / CUDA_CHECK_KERNEL macros, DeviceBuffer<T> (RAII device array)
+    device_tables.cuh     Device*Tables: device copies of the exported tables; view() = POD
+                          struct of raw pointers that kernels take by value
+    device_state.cuh      DeviceState: all species in one array; StateView for kernels
+    gpu_job.sh            HTCondor wrapper: prints the GPU, runs the transferred binary
+    test_cuda.sub         HTCondor submit file for test_cuda
+    logs/                 job output (git-ignored)
     gpu_evolver.cuh       GpuEvolver class: owns device state, runs N steps
     gpu_evolver.cu        upload, step loop, download
     kernels_source.cu
@@ -102,11 +107,14 @@ The CPU files only gain the `const` export methods from step 1.
 ## Build
 
 - Requires CUDA ≥ 12.0 (for `-std=c++20`) and a host compiler supported by that CUDA version.
-- New Makefile targets: `make cuda` builds `cr_solver_cuda`, and `make test-cuda` builds and runs `test_cuda`.
+  The cluster has CUDA 12.6 and GCC 11.5 on AlmaLinux 9, which qualifies.
+- Makefile targets: `make cuda` builds `test_cuda` now and `cr_solver_cuda` from step 8;
+  `make test-cuda` builds and runs `test_cuda` (needs a GPU, so on the cluster use the submit file).
   - `NVCC ?= nvcc`
-  - `CUDA_ARCH ?= sm_86`
-  - flags: `-O3 -std=c++20 -arch=$(CUDA_ARCH)`
-  - host `.cpp` files compiled by the host compiler and linked with `nvcc`
+  - `CUDA_ARCH ?= 80 86` (a list; one `-gencode` per entry, so the binary runs on the A100 and the 3090)
+  - flags: `-O3 -std=c++20 -gencode ... -Xcompiler -Wall,-Wextra`
+  - `nvcc` compiles the `.cu` file and passes the host `.cpp` files to the host compiler
+  - the CUDA runtime is linked statically, so GPU nodes need only the driver
 - These targets must not change `all`, `test` or `openmp`.
 
 ## Validation criteria
@@ -127,7 +135,7 @@ Status values: `–` not started, `written`, `compiles`, `pass`, `fail (see note
 | # | Step | Written | Compiles on 3090 | Tests on 3090 | Commit |
 |---|---|---|---|---|---|
 | 1 | CPU solvers: `const` export methods for coefficient tables; CPU tests still pass | written | n/a | pass (CPU, Mac) | see git log |
-| 2 | `cuda_check.cuh`, `DeviceBuffer`, `gpu_tables.hpp`; Makefile `cuda` / `test-cuda` targets; trivial upload/download round-trip test | – | – | – | |
+| 2 | `cuda_check.cuh`, `DeviceBuffer`, `device_tables.cuh`, `device_state.cuh`; Makefile `cuda` / `test-cuda` targets; HTCondor job; round-trip test | written (syntax-checked with clang CUDA mode on the Mac) | – | – | see git log |
 | 3 | Source injection kernel + test | – | – | – | |
 | 4 | Diffusion R and z sweep kernels + one-step and 20-step tests | – | – | – | |
 | 5 | Advection flux/update kernels, all limiters, Euler and SSPRK2, skip inactive directions + tests | – | – | – | |
@@ -140,13 +148,19 @@ Status values: `–` not started, `written`, `compiles`, `pass`, `fail (see note
 
 ## 3090 round trip
 
-On the 3090 machine, after pulling `claude/pde`, run these and paste the output back:
+The GPUs sit behind HTCondor at DESY Zeuthen (`ampere01–05`: RTX 3090; `amphion`: A100).
+The login node has `nvcc` but no GPU, so build there and run as a batch job.
+After getting branch `claude/pde` onto the cluster, from `Cpp/energy_loss`:
 
 ```bash
-nvidia-smi
-nvcc --version
-cd Cpp/energy_loss && make cuda test-cuda 2>&1 | tail -50
+make cuda 2>&1 | tail -50          # on the login node
+condor_submit cuda/test_cuda.sub
+condor_q                           # wait until the job is gone
+cat cuda/logs/test_cuda.*.out cuda/logs/test_cuda.*.err
 ```
+
+Paste the build output and the job's `.out`/`.err` back. `test_cuda` exits with status 2
+and says so when started on a node without a GPU.
 
 For step 8 and later, also run:
 
@@ -158,7 +172,8 @@ For step 8 and later, also run:
 
 ## Open questions
 
-- CUDA version, OS and host compiler on the 3090 machine (determines whether C++20 works in `.cu` files).
+- ~~CUDA version, OS and host compiler~~ Answered: CUDA 12.6, GCC 11.5, AlmaLinux 9, HTCondor pool.
+- How the branch gets to the cluster: push `claude/pde` to `origin` (GitHub), or copy a `git bundle`.
 - Whether a CPU baseline should also be timed on the 3090 machine, for a fair same-machine speedup.
 - Where `compare.py` should live in the repo (currently a scratch script).
 
@@ -172,6 +187,23 @@ For step 8 and later, also run:
 ## Notes
 
 (Record failures, compiler errors, surprises and decisions taken during the port here, newest first.)
+
+- **Step 2 (2026-11-20).** Written, not yet compiled with nvcc.
+  - `gpu_tables.hpp` became `device_tables.cuh`: the host `Tables` structs already exist
+    from step 1, so this header holds their device copies instead. Each `Device*Tables`
+    owns `DeviceBuffer`s; `view()` returns a POD struct of pointers (`DiffusionView`,
+    `AdvectionView`, `MomentumView`, `NuclearView`) for kernels. Diffusion kernels index the
+    factors with `kk = uniform ? 0 : k`.
+  - `DeviceState` holds every species in one array with the Field3D layout; `StateView`
+    gives kernels `q[s*species_stride + k*plane + (i+NG)*row + (j+NG)]`.
+  - `test_cuda` checks: device query; `CUDA_CHECK` throws; `DeviceBuffer` round trip, move,
+    offsets, range check; a kernel's `__fma_rn` equals host `std::fma` bit for bit (also on
+    subnormals); `DeviceState` round trip and indexing (physical cells negated, ghosts untouched)
+    on the test grid and the default 100×100×50, 10-species size (43 MB); every table
+    uploaded and read back bitwise.
+  - On the Mac, `test_cuda.cu` passes `clang++ -x cuda --cuda-host-only` and
+    `--cuda-device-only -fsyntax-only` against a stub `cuda_runtime.h`. That catches C++
+    errors, not nvcc/EDG-specific ones.
 
 - **Step 1 (2026-11-19).** Each solver has `Tables tables() const` returning plain
   `std::vector`s: `cr_diffusion`, `cr_advection`, `cr_momentum` and `cr_nuclear` `::Solver::Tables`.
