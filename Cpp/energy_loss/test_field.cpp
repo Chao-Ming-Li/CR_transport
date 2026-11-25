@@ -73,7 +73,7 @@ int main() {
     Field2D vertical_velocity(grid, Field2D::Location::VerticalFace);
     std::fill(radial_velocity.data.begin(), radial_velocity.data.end(), -1.0);
     std::fill(vertical_velocity.data.begin(), vertical_velocity.data.end(), -1.0);
-    initialize_wind_velocity(radial_velocity, vertical_velocity, 300.0);
+    initialize_wind_velocity(radial_velocity, vertical_velocity, grid, 300.0, "z_constant", 0.5, 5.0);
     for (int i = 0; i < radial_velocity.nR(); ++i) {
         for (int j = 0; j < radial_velocity.nz(); ++j) {
             check(radial_velocity(i, j) == 0.0);

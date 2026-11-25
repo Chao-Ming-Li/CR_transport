@@ -1,6 +1,7 @@
 #include "cross_section.hpp"
 #include "initialization.hpp"
 #include <cmath>
+#include <numbers>
 
 void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index) {
     for (int k = 0; k < q.nrigidity(); ++k) {
@@ -16,19 +17,37 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
     }
 }
 
-void initialize_wind_velocity(Field2D &vR, Field2D &vZ, double wind_km_per_s) {
-    // Constant +z wind: convert km/s to kpc/yr. The lower face
-    // has zero flux to match the reflecting z=0 boundary.
-    // Thus div(v)=v_z/dz only in the bottom cell and is zero above it.
-    const double v_z = wind_km_per_s * physical_constants::km_s_to_kpc_yr;
+void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
+                              double wind_km_per_s, const std::string &profile,
+                              double reference_kpc, double half_angle_deg) {
+    const double speed = wind_km_per_s * physical_constants::km_s_to_kpc_yr;
+    const bool constant_z = profile == "z_constant";
+    const bool radial = profile == "radial_constant" || profile == "radial_linear";
+    const bool linear = profile == "radial_linear";
+    const double half_angle = half_angle_deg * std::numbers::pi / 180.0;
+    const double core_angle = 0.8 * half_angle;
+    const auto radial_factor = [&](double R, double z) {
+        const double angle = std::atan2(R, z);
+        if (half_angle_deg < 90.0 && angle >= half_angle) return 0.0;
+        const double window = half_angle_deg == 90.0 || angle <= core_angle ? 1.0 :
+            0.5 * (1.0 + std::cos(std::numbers::pi * (angle - core_angle) / (half_angle - core_angle)));
+        return speed * window / (linear ? reference_kpc : std::hypot(R, z));
+    };
+
     for (int i = 0; i < vR.nR(); ++i) {
-        for (int j = 0; j < vR.nz(); ++j) {
-            vR(i, j) = 0.0;
-        }
+        const double R = grid.R().face(i);
+        for (int j = 0; j < vR.nz(); ++j)
+            vR(i, j) = radial && i != 0 ? R * radial_factor(R, grid.z().center(j)) : 0.0;
     }
-    for (int i = 0; i < vZ.nR(); ++i) {
-        for (int j = 0; j < vZ.nz(); ++j) {
-            vZ(i, j) = j == 0 ? 0.0 : v_z;
+    for (int j = 0; j < vZ.nz(); ++j) {
+        const double z = grid.z().face(j);
+        for (int i = 0; i < vZ.nR(); ++i) {
+            if (j == 0)
+                vZ(i, j) = 0.0;
+            else if (radial)
+                vZ(i, j) = z * radial_factor(grid.radial_centroid(i), z);
+            else
+                vZ(i, j) = constant_z ? speed : z * (speed / reference_kpc);
         }
     }
 }

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "field.hpp"
+#include <string>
 
 void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index);
 // vR must be RadialFace and vZ must be VerticalFace.
-void initialize_wind_velocity(Field2D &vR, Field2D &vZ, double wind_km_per_s);
+void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
+                              double wind_km_per_s, const std::string &profile,
+                              double reference_kpc, double half_angle_deg);
 void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid);
 
 namespace cr_diffusion {

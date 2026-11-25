@@ -157,3 +157,21 @@ D0 的换算为 `D0_internal = D0_cm2_per_s * seconds_per_year / cm_per_kpc^2`�
 旧配置中的 `D0_kpc2_per_yr` 需改名并换算数值，避免混淆单位。
 
 物理常数、单位换算与核数据统一定义在 `cross_section.hpp`（常数位于 `physical_constants` 命名空间）；所有输运和核反应均采用 Julian year（365.25 天）。
+
+### Wind profiles
+
+Set `wind_profile` in `model.cfg`. Existing configurations default to `z_constant`.
+Let `V = wind_km_per_s`, `L = wind_reference_kpc`, and `r = sqrt(R² + z²)`.
+
+| Profile | Velocity before angular taper |
+| --- | --- |
+| `z_constant` | `(0, V)` |
+| `z_linear` | `(0, V z/L)` |
+| `radial_constant` | `V (R,z)/r` |
+| `radial_linear` | `V (R,z)/L` |
+
+The normal component on each reflecting lower face is zero. The radial
+profiles have a cosine taper from 80% of the half-opening angle to
+`wind_half_angle_deg`, measured from the z axis. Use 90 degrees for an
+untapered radial field. Linear profiles are uncapped. The constant radial
+profile is singular in direction at the origin and is sampled on faces.

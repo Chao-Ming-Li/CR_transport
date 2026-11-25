@@ -49,7 +49,8 @@ int run_model(int argc, char **argv) {
     Field2D gas(grid);
     initialize_gas(gas, nH, grid);
     Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
-    initialize_wind_velocity(vR, vZ, settings.wind_km_per_s);
+    initialize_wind_velocity(vR, vZ, grid, settings.wind_km_per_s, settings.wind_profile,
+                             settings.wind_reference_kpc, settings.wind_half_angle_deg);
 
     const CFLNumbers cfl = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes);
 

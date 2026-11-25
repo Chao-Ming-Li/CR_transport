@@ -28,6 +28,9 @@ struct ModelParameters {
     double helium_enhancement;
     double source_rate;
     double wind_km_per_s;
+    std::string wind_profile = "z_constant";
+    double wind_reference_kpc = 0.5;
+    double wind_half_angle_deg = 5.0;
     double source_R_kpc;
     double source_z_kpc;
     double source_width_kpc;

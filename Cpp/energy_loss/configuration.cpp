@@ -60,6 +60,12 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "nH_cm3") number >> p.nH_cm3;
         else if (key == "helium_enhancement") number >> p.helium_enhancement;
         else if (key == "source_rate") number >> p.source_rate;
+        else if (key == "wind_profile") {
+            p.wind_profile = value;
+            continue;
+        }
+        else if (key == "wind_reference_kpc") number >> p.wind_reference_kpc;
+        else if (key == "wind_half_angle_deg") number >> p.wind_half_angle_deg;
         else if (key == "wind_km_per_s") number >> p.wind_km_per_s;
         else if (key == "source_R_kpc") number >> p.source_R_kpc;
         else if (key == "source_z_kpc") number >> p.source_z_kpc;
@@ -123,6 +129,13 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!std::isfinite(p.nH_cm3)) throw std::runtime_error("Nonfinite parameter: nH_cm3");
     if (!std::isfinite(p.helium_enhancement)) throw std::runtime_error("Nonfinite parameter: helium_enhancement");
     if (!std::isfinite(p.source_rate)) throw std::runtime_error("Nonfinite parameter: source_rate");
+    if (p.wind_profile != "z_constant" && p.wind_profile != "z_linear" &&
+        p.wind_profile != "radial_constant" && p.wind_profile != "radial_linear")
+        throw std::runtime_error("Unknown wind_profile: " + p.wind_profile);
+    if (!std::isfinite(p.wind_reference_kpc) || p.wind_reference_kpc <= 0.0)
+        throw std::runtime_error("Require finite wind_reference_kpc > 0");
+    if (!std::isfinite(p.wind_half_angle_deg) || p.wind_half_angle_deg <= 0.0 || p.wind_half_angle_deg > 90.0)
+        throw std::runtime_error("Require 0 < wind_half_angle_deg <= 90");
     if (!std::isfinite(p.wind_km_per_s)) throw std::runtime_error("Nonfinite parameter: wind_km_per_s");
     if (!std::isfinite(p.source_R_kpc)) throw std::runtime_error("Nonfinite parameter: source_R_kpc");
     if (!std::isfinite(p.source_z_kpc)) throw std::runtime_error("Nonfinite parameter: source_z_kpc");
@@ -159,6 +172,9 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "nH_cm3 = " << p.nH_cm3 << '\n';
     output << "helium_enhancement = " << p.helium_enhancement << '\n';
     output << "source_rate = " << p.source_rate << '\n';
+    output << "wind_profile = " << p.wind_profile << '\n';
+    output << "wind_reference_kpc = " << p.wind_reference_kpc << '\n';
+    output << "wind_half_angle_deg = " << p.wind_half_angle_deg << '\n';
     output << "wind_km_per_s = " << p.wind_km_per_s << '\n';
     output << "source_R_kpc = " << p.source_R_kpc << '\n';
     output << "source_z_kpc = " << p.source_z_kpc << '\n';
