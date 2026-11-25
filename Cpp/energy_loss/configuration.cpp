@@ -286,6 +286,25 @@ void write_density_distributions(const std::filesystem::path &directory, const s
     }
 }
 
+void write_grid_faces(const std::filesystem::path &directory, const SpatialGrid &grid) {
+    std::filesystem::create_directories(directory);
+    const auto write_axis = [&](const std::string &name, const AxisGrid &axis) {
+        const std::filesystem::path path = directory / name;
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        if (!output)
+            throw std::runtime_error("Cannot open grid output: " + path.string());
+        for (int i = 0; i <= axis.size(); ++i) {
+            const double face = axis.face(i);
+            output.write(reinterpret_cast<const char *>(&face), sizeof(double));
+        }
+        output.close();
+        if (!output)
+            throw std::runtime_error("Failed writing grid output: " + path.string());
+    };
+    write_axis("R_faces.bin", grid.R());
+    write_axis("z_faces.bin", grid.z());
+}
+
 std::vector<cross_section::Isotope> select_isotopes(const ModelParameters &p) {
     using cross_section::Isotope;
     const std::string &mode = p.mode;

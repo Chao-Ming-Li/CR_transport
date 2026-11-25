@@ -87,10 +87,17 @@ Q_d(Rg_d) = reaction_rate * q_p(Rg_d / alpha) / alpha
 （当前平台为小端 float64），存储顺序为 `[nRg][nR][nz]`，z 最快变化，
 不包含 ghost 单元，不乘空间体积或刚度宽度。同名文件每次覆盖。
 维度及网格范围从同目录的 `resolved.cfg` 读取，`settings.txt` 记录运行摘要。
+空间网格是非均匀的，所以同时输出网格面坐标（kpc，float64，无头）：
+`R_faces.bin` 含 nR+1 个径向面，`z_faces.bin` 含 nz+1 个竖直面。
+刚度面为 `np.geomspace(Rg_min_GV, Rg_max_GV, nRg + 1)`。
 
 ```python
+R_faces = np.fromfile("output/cr_solver/R_faces.bin", dtype=np.float64)
+z_faces = np.fromfile("output/cr_solver/z_faces.bin", dtype=np.float64)
+nR, nz = len(R_faces) - 1, len(z_faces) - 1
 q = np.fromfile("output/cr_solver/C12.bin", dtype=np.float64).reshape(nRg, nR, nz)
 # q[k, i, j] 对应 C++ 的 density[s](k, i, j)
+volume = np.pi * np.diff(R_faces**2)[:, None] * np.diff(z_faces)[None, :]   # 环形单元体积
 ```
 
 其中 `np` 为 NumPy，各维度使用该次运行 `resolved.cfg` 中的值。

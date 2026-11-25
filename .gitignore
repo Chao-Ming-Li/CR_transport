@@ -17,3 +17,12 @@ __pycache__/
 # macOS 文件
 .DS_Store
 
+
+# Cpp/energy_loss 构建产物与运行输出
+Cpp/energy_loss/cr_solver
+Cpp/energy_loss/cr_solver_omp
+Cpp/energy_loss/test_*
+!Cpp/energy_loss/test_*.cpp
+!Cpp/energy_loss/test_*.cu
+Cpp/energy_loss/*_omp
+Cpp/energy_loss/output/

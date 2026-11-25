@@ -70,3 +70,5 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
 
 // Raw native double values in [rigidity][R][z] order, z contiguous; physical cells only.
 void write_density_distributions(const std::filesystem::path &directory, const std::vector<cross_section::Isotope> &isotopes, const std::vector<Field3D> &density);
+// Writes R_faces.bin (nR+1 values) and z_faces.bin (nz+1 values), raw float64 in kpc.
+void write_grid_faces(const std::filesystem::path &directory, const SpatialGrid &grid);

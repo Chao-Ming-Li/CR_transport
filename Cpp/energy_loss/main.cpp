@@ -129,6 +129,7 @@ int run_model(int argc, char **argv) {
 
     // 6. Write physical density distributions and run parameters.
     write_density_distributions(output_directory, isotopes, density);
+    write_grid_faces(output_directory, grid);
     write_model_parameters(output_directory / "resolved.cfg", settings);
     write_run_parameters(output_directory / "settings.txt", settings, isotopes, D0, cfl);
     std::cout << "Completed " << count << " isotopes, t=" << steps * dt << " yr; distributions: " << output_directory << '\n';
