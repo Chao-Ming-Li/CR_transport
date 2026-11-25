@@ -14,7 +14,7 @@ namespace cr_momentum {
     // dq/dt = -dJ/dRg,
     // J = -(div(v)/3)*Rg*q - Rg^2*Dpp*d(q/Rg^2)/dRg.
     // Units: kpc, yr, GV; Dpp denotes D_RgRg in GV^2/yr.
-    // Upwind adiabatic flux, two-point diffusion, Crank-Nicolson in time.
+    // Van Leer PLM translation in log rigidity; Strang split around CN diffusion.
     // CN does not guarantee nonnegative densities for arbitrary timesteps.
     // Face coefficients are spatially uniform and computed from the model at construction.
     // Set vA=0 in the model to disable rigidity diffusion.
@@ -33,12 +33,14 @@ namespace cr_momentum {
         struct System {
             explicit System(int n) : left(n), right(n), multiplier(n), upper(n), inverse_pivot(n) {}
             std::vector<double> left, right, multiplier, upper, inverse_pivot;
-            double lower_loss = 0, upper_loss = 0;
+
         };
-        std::vector<System> systems_;
-        std::vector<std::size_t> cell_system_;
+        System diffusion_;
+        bool has_diffusion_ = false;
+        std::vector<double> shifts_;
         std::vector<double> faces_, widths_, diff_left_, diff_right_;
-        System build_system(double rate) const;
+        System build_diffusion() const;
+        void remap(Field3D &q, int i, int j, double shift, std::vector<double> &mass) const;
         std::vector<std::vector<double>> work_;
     };
 

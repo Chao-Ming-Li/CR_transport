@@ -123,7 +123,7 @@ int main() {
     const double coarse_error = error(4), fine_error = error(8);
     check(coarse_error / fine_error > 3.9 && coarse_error / fine_error < 4.1);
 
-    // An isolated outflow cell follows the scalar CN decay factor, at both ends.
+    // An isolated donor with zero slope retains its untranslated fraction.
     for (const double rate : {-0.1, 0.1}) {
         for (int i = 0; i < vz.nR(); ++i) {
             for (int j = 0; j < vz.nz(); ++j) {
@@ -141,10 +141,9 @@ int main() {
         cr_momentum::Solver solver(grid, small_Rg, vr, vz, no_reacceleration, dt,
                                    cr_momentum::Boundary::Outflow,
                                    cr_momentum::Boundary::Outflow);
-        const double face = small_Rg.face(rate < 0.0 ? k : k + 1);
-        const double decay = std::abs(rate) * face / small_Rg.width(k);
         solver.advance(density);
-        check(std::abs(density(k,0,0) - (1.0 - 0.5*dt*decay)/(1.0 + 0.5*dt*decay)) < 1e-13);
+        const double retained = 1.0 - std::abs(rate) * dt / small_Rg.log_width(k);
+        check(std::abs(density(k,0,0) - retained) < 1e-13);
     }
     std::cout << "Momentum: identity, cooling, conservation, diffusion equilibrium, heating, outflow, small-step positivity and CN second-order convergence passed.\n";
 }
