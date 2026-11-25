@@ -175,3 +175,19 @@ profiles have a cosine taper from 80% of the half-opening angle to
 `wind_half_angle_deg`, measured from the z axis. Use 90 degrees for an
 untapered radial field. Linear profiles are uncapped. The constant radial
 profile is singular in direction at the origin and is sampled on faces.
+
+The spatial grid uses capped geometric widths along both axes, starting at
+50 pc in R and 20 pc in z. Set `R_growth` and `z_growth` independently in
+[1.01, 1.05] (default 1.03). Widths saturate at 1 kpc, with the final cell
+clipped to the domain boundary. The solver derives the cell counts from the
+grid; any legacy `nR` and `nz` entries are ignored as inputs.
+
+### Operator timesteps
+
+With `total_time_yr` set, a positive `dt_yr` caps the base timestep.
+If omitted, the solver sizes the base timestep from the configured CFL
+diagnostics. Spatial diffusion, injection and nuclear reactions use the
+base step. `advection_interval` and `momentum_interval` specify how many
+base steps to accumulate before advancing each operator. The last update
+uses the remaining duration. Both intervals default to one if omitted.
+The explicit advection CFL check uses the scheduled advection step.

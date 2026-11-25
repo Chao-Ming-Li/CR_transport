@@ -5,6 +5,7 @@
 #include "initialization.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,10 +14,15 @@ struct ModelParameters {
     std::string mode;
     std::string output_directory;
     int steps;
+    int advection_interval = 1;
+    int momentum_interval = 1;
     int nR;
     int nz;
+    double R_growth = 1.03;
+    double z_growth = 1.03;
     int nRg;
     double dt_yr;
+    std::optional<double> total_time_yr;
     double R_max_kpc;
     double z_max_kpc;
     double Rg_min_GV;
@@ -35,13 +41,14 @@ struct ModelParameters {
     double source_z_kpc;
     double source_width_kpc;
     double source_index;
+    std::string source_profile = "gaussian";
     std::vector<double> source_weights;
 };
 
 // Dimensionless dt times the maximum discrete outgoing/diagonal loss rate.
 struct CFLNumbers {
     double advection = 0.0;
-    double advection_limit = 0.5; // Conservative PLM + SSPRK2 bound on the main uniform grid.
+    double advection_limit = 0.5; // Conservative PLM + SSPRK2 bound used for the spatial grid.
     double spatial_diffusion_R = 0.0;
     double spatial_diffusion_z = 0.0;
     double spatial_diffusion = 0.0;
@@ -53,7 +60,7 @@ struct CFLNumbers {
 
 CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &grid, const RgGrid &Rg,
                                 const Field2D &vR, const Field2D &vZ, const Field2D &gas,
-                                const cr_diffusion::DiffusionModel &model, const std::vector<cross_section::Isotope> &isotopes);
+                                const cr_diffusion::DiffusionModel &model, const std::vector<cross_section::Isotope> &isotopes, bool enforce_advection_limit = true);
 
 ModelParameters read_model_parameters(const std::filesystem::path &path);
 void validate_model_parameters(const ModelParameters &p);

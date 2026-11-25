@@ -6,7 +6,9 @@
 #include "nuclear_solver.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <limits>
 #include <iostream>
 #include <string>
 #include <stdexcept>
@@ -19,22 +21,23 @@ int run_model(int argc, char **argv) {
     // 1. Read all run parameters from the configuration file and convert the physical units.
     if (argc > 2)
         throw std::runtime_error("Usage: cr_solver [model.cfg]");
-    const ModelParameters settings = read_model_parameters(argc == 2 ? argv[1] : "model.cfg");
+    ModelParameters settings = read_model_parameters(argc == 2 ? argv[1] : "model.cfg");
     const std::string &mode = settings.mode;
-    const int steps = settings.steps;
     const std::filesystem::path output_directory = settings.output_directory;
-    const double dt = settings.dt_yr;
     const double D0 = settings.D0_cm2_per_s * physical_constants::seconds_per_year / (physical_constants::cm_per_kpc * physical_constants::cm_per_kpc);
     const double delta = settings.delta, vA = settings.vA_km_per_s;
     const double nH = settings.nH_cm3, helium_enhancement = settings.helium_enhancement;
     const double source_rate = settings.source_rate;
-    const int nR = settings.nR, nz = settings.nz, nRg = settings.nRg;
+    const int nRg = settings.nRg;
     const double R_max = settings.R_max_kpc, z_max = settings.z_max_kpc;
     const double Rg_min = settings.Rg_min_GV, Rg_max = settings.Rg_max_GV;
     const cr_diffusion::DiffusionModel model(D0, delta, vA);
 
     // 2. Construct grids
-    const SpatialGrid grid(AxisGrid::linear(nR, 0.0, R_max), AxisGrid::linear(nz, 0.0, z_max));
+    const SpatialGrid grid(AxisGrid::geometric_capped(0.0, R_max, 0.050, 1.0, settings.R_growth),
+                           AxisGrid::geometric_capped(0.0, z_max, 0.020, 1.0, settings.z_growth));
+    settings.nR = grid.nR();
+    settings.nz = grid.nz();
     const RgGrid Rg = RgGrid::logarithmic(nRg + 1, Rg_min, Rg_max);
     
     // 3. Select isotopes and their source weights.
@@ -45,19 +48,46 @@ int run_model(int argc, char **argv) {
     const int count = static_cast<int>(isotopes.size());
     std::vector<Field3D> density(count, Field3D(grid, Rg));
     Field3D source_profile(grid, Rg);
-    initialize_CR_source(source_profile, grid, Rg, settings.source_R_kpc, settings.source_z_kpc, settings.source_width_kpc, settings.source_index);
+    initialize_CR_source(source_profile, grid, Rg, settings.source_R_kpc, settings.source_z_kpc, settings.source_width_kpc, settings.source_index,
+                         settings.source_profile == "thin_disk");
     Field2D gas(grid);
     initialize_gas(gas, nH, grid);
     Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
     initialize_wind_velocity(vR, vZ, grid, settings.wind_km_per_s, settings.wind_profile,
                              settings.wind_reference_kpc, settings.wind_half_angle_deg);
 
+    if (settings.total_time_yr) {
+        const double requested_dt = settings.dt_yr;
+        settings.dt_yr = 1.0;
+        const auto rates = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes, false);
+        // Use the explicit advection limit and a sufficient CN positivity bound.
+        const double inverse_limit = std::max({rates.advection * settings.advection_interval / rates.advection_limit,
+            rates.spatial_diffusion_R / 2.0, rates.spatial_diffusion_z / 2.0,
+            rates.momentum_diffusion / 2.0});
+        const double required_steps = std::ceil(requested_dt > 0.0
+            ? *settings.total_time_yr / requested_dt
+            : *settings.total_time_yr * inverse_limit / 0.9);
+        if (!std::isfinite(required_steps) || required_steps > std::numeric_limits<int>::max())
+            throw std::runtime_error("Automatic timestep requires too many steps");
+        settings.steps = std::max(1, static_cast<int>(required_steps));
+        settings.dt_yr = *settings.total_time_yr / settings.steps;
+    }
+    const int steps = settings.steps;
+    const double dt = settings.dt_yr;
     const CFLNumbers cfl = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes);
 
     // Cache the fixed grids, coefficients and timestep in each solver.
-    cr_advection::Solver advection(grid, vR, vZ, dt);
+    const int adv_interval = settings.advection_interval;
+    const int mom_interval = settings.momentum_interval;
+    if (cfl.advection * std::min(steps, adv_interval) > cfl.advection_limit)
+        throw std::runtime_error("Scheduled advection step exceeds CFL limit; reduce dt_yr or advection_interval");
+    cr_advection::Solver advection(grid, vR, vZ, dt * std::min(steps, adv_interval));
+    cr_advection::Solver advection_tail(grid, vR, vZ, dt * (steps % adv_interval));
     cr_diffusion::Solver diffusion(grid, Rg, model, dt);
-    cr_momentum::Solver momentum(grid, Rg, vR, vZ, model, dt, cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
+    cr_momentum::Solver momentum(grid, Rg, vR, vZ, model, dt * std::min(steps, mom_interval),
+                                 cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
+    cr_momentum::Solver momentum_tail(grid, Rg, vR, vZ, model, dt * (steps % mom_interval),
+                                      cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
     cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt, helium_enhancement);
 
     // 5. Evolve: source -> diffusion -> advection -> momentum -> nuclear reactions.
@@ -83,11 +113,13 @@ int run_model(int argc, char **argv) {
                 }
             }
             diffusion.advance(density[s]);
-            if (evolve_advection) {
-                advection.advance(density[s]);
+            if (evolve_advection && ((step + 1) % adv_interval == 0 || step + 1 == steps)) {
+                auto &solver = (step + 1) % adv_interval == 0 ? advection : advection_tail;
+                solver.advance(density[s]);
             }
-            if (evolve_momentum) {
-                momentum.advance(density[s]);
+            if (evolve_momentum && ((step + 1) % mom_interval == 0 || step + 1 == steps)) {
+                auto &solver = (step + 1) % mom_interval == 0 ? momentum : momentum_tail;
+                solver.advance(density[s]);
             }
         }
         if (evolve_nuclear) {

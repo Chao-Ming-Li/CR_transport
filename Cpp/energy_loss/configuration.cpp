@@ -46,9 +46,22 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         // The stream try to read the value as the type defined for key values. If it succeeds, it will store it in the corresponding member variable. If it fails, it will set the failbit of the stream.
         std::istringstream number(value);
         if (key == "steps") number >> p.steps; 
+        else if (key == "advection_interval") number >> p.advection_interval;
+        else if (key == "momentum_interval") number >> p.momentum_interval;
         else if (key == "nR") number >> p.nR;
         else if (key == "nz") number >> p.nz;
+        else if (key == "R_growth") number >> p.R_growth;
+        else if (key == "z_growth") number >> p.z_growth;
         else if (key == "nRg") number >> p.nRg;
+        else if (key == "total_time_yr") {
+            double time = 0.0;
+            number >> time;
+            p.total_time_yr = time;
+        }
+        else if (key == "source_profile") {
+            p.source_profile = value;
+            continue;
+        }
         else if (key == "dt_yr") number >> p.dt_yr;
         else if (key == "R_max_kpc") number >> p.R_max_kpc;
         else if (key == "z_max_kpc") number >> p.z_max_kpc;
@@ -101,23 +114,38 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
     if (input.bad())
         throw std::runtime_error("Failed reading configuration: " + path.string());
     for (const char *key : {
-        "mode", "output_directory", "steps", "dt_yr", "source_weights",
-        "nR", "nz", "nRg", "R_max_kpc", "z_max_kpc", "Rg_min_GV", "Rg_max_GV",
+        "mode", "output_directory", "source_weights",
+        "nRg", "R_max_kpc", "z_max_kpc", "Rg_min_GV", "Rg_max_GV",
         "D0_cm2_per_s", "delta", "vA_km_per_s", "wind_km_per_s",
         "nH_cm3", "helium_enhancement", "source_rate", "source_R_kpc",
-        "source_z_kpc", "source_width_kpc", "source_index"
+        "source_z_kpc", "source_index"
     }) {
         if (!seen.contains(key))
             throw std::runtime_error("Missing configuration key: " + std::string(key));
     }
+    if (!p.total_time_yr && (!seen.contains("steps") || !seen.contains("dt_yr")))
+        throw std::runtime_error("Specify total_time_yr or both steps and dt_yr");
+    if (p.source_profile == "gaussian" && !seen.contains("source_width_kpc"))
+        throw std::runtime_error("Missing configuration key: source_width_kpc");
     validate_model_parameters(p);
     return p;
 }
 
 void validate_model_parameters(const ModelParameters &p) {
     // Setup-only checks: prevent invalid grids and singular diffusion coefficients.
-    if (p.steps < 0 || p.nR < 2 || p.nz < 2 || p.nRg < 1 || p.nRg == std::numeric_limits<int>::max())
-        throw std::runtime_error("Require steps >= 0, nR,nz >= 2 and 1 <= nRg < INT_MAX");
+    if (p.advection_interval < 1 || p.momentum_interval < 1)
+        throw std::runtime_error("Operator intervals must be positive");
+    if (p.steps < 0 || p.nRg < 1 || p.nRg == std::numeric_limits<int>::max())
+        throw std::runtime_error("Require steps >= 0 and 1 <= nRg < INT_MAX");
+    if (!(p.R_growth >= 1.01 && p.R_growth <= 1.05 &&
+          p.z_growth >= 1.01 && p.z_growth <= 1.05))
+        throw std::runtime_error("Require R_growth and z_growth in [1.01, 1.05]");
+    if (p.total_time_yr && (!std::isfinite(*p.total_time_yr) || *p.total_time_yr <= 0.0))
+        throw std::runtime_error("Require finite total_time_yr > 0");
+    if (p.source_profile != "gaussian" && p.source_profile != "thin_disk")
+        throw std::runtime_error("Unknown source_profile: " + p.source_profile);
+    if (p.source_profile == "thin_disk" && (p.source_R_kpc <= 0.0 || p.source_z_kpc <= 0.0))
+        throw std::runtime_error("Require positive thin-disk radius and half-height");
     if (!std::isfinite(p.dt_yr)) throw std::runtime_error("Nonfinite parameter: dt_yr");
     if (!std::isfinite(p.R_max_kpc)) throw std::runtime_error("Nonfinite parameter: R_max_kpc");
     if (!std::isfinite(p.z_max_kpc)) throw std::runtime_error("Nonfinite parameter: z_max_kpc");
@@ -146,7 +174,7 @@ void validate_model_parameters(const ModelParameters &p) {
         throw std::runtime_error("Invalid timestep or grid bounds");
     if (p.D0_cm2_per_s <= 0.0 || p.delta <= 0.0 || p.delta >= 2.0 || p.vA_km_per_s < 0.0)
         throw std::runtime_error("Require D0 > 0, 0 < delta < 2 and vA >= 0");
-    if (p.nH_cm3 < 0.0 || p.helium_enhancement < 0.0 || p.source_rate < 0.0 || p.source_width_kpc <= 0.0)
+    if (p.nH_cm3 < 0.0 || p.helium_enhancement < 0.0 || p.source_rate < 0.0 || (p.source_profile == "gaussian" && p.source_width_kpc <= 0.0))
         throw std::runtime_error("Require nonnegative gas/source rates and positive source width");
     if (p.mode.empty() || p.mode.back() == ',' || p.output_directory.empty())
         throw std::runtime_error("Empty mode/output directory or trailing comma in mode");
@@ -157,9 +185,15 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << std::setprecision(17);
     output << "mode = " << p.mode << '\n';
     output << "output_directory = " << p.output_directory << '\n';
+    if (p.total_time_yr)
+        output << "total_time_yr = " << *p.total_time_yr << '\n';
+    output << "advection_interval = " << p.advection_interval << '\n';
+    output << "momentum_interval = " << p.momentum_interval << '\n';
     output << "steps = " << p.steps << '\n';
     output << "nR = " << p.nR << '\n';
     output << "nz = " << p.nz << '\n';
+    output << "R_growth = " << p.R_growth << '\n';
+    output << "z_growth = " << p.z_growth << '\n';
     output << "nRg = " << p.nRg << '\n';
     output << "dt_yr = " << p.dt_yr << '\n';
     output << "R_max_kpc = " << p.R_max_kpc << '\n';
@@ -176,6 +210,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "wind_reference_kpc = " << p.wind_reference_kpc << '\n';
     output << "wind_half_angle_deg = " << p.wind_half_angle_deg << '\n';
     output << "wind_km_per_s = " << p.wind_km_per_s << '\n';
+    output << "source_profile = " << p.source_profile << '\n';
     output << "source_R_kpc = " << p.source_R_kpc << '\n';
     output << "source_z_kpc = " << p.source_z_kpc << '\n';
     output << "source_width_kpc = " << p.source_width_kpc << '\n';
@@ -209,6 +244,11 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
     }
     parameters << "cfl_definition=dt times maximum discrete diagonal loss rate\n"
                << "cfl_advection=" << cfl.advection << '\n'
+               << "advection_interval=" << p.advection_interval << '\n'
+               << "momentum_interval=" << p.momentum_interval << '\n'
+               << "advection_step_yr=" << p.dt_yr * std::min(p.steps, p.advection_interval) << '\n'
+               << "momentum_step_yr=" << p.dt_yr * std::min(p.steps, p.momentum_interval) << '\n'
+               << "cfl_advection_scheduled=" << cfl.advection * std::min(p.steps, p.advection_interval) << '\n'
                << "cfl_advection_limit=" << cfl.advection_limit << '\n'
                << "cfl_spatial_diffusion_R=" << cfl.spatial_diffusion_R << '\n'
                << "cfl_spatial_diffusion_z=" << cfl.spatial_diffusion_z << '\n'
@@ -282,7 +322,7 @@ std::vector<cross_section::Isotope> select_isotopes(const ModelParameters &p) {
     return isotopes;
 }
 
-CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &grid, const RgGrid &Rg, const Field2D &vR, const Field2D &vZ, const Field2D &gas, const cr_diffusion::DiffusionModel &model, const std::vector<cross_section::Isotope> &isotopes) {
+CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &grid, const RgGrid &Rg, const Field2D &vR, const Field2D &vZ, const Field2D &gas, const cr_diffusion::DiffusionModel &model, const std::vector<cross_section::Isotope> &isotopes, bool enforce_advection_limit) {
     CFLNumbers cfl;
     double max_outflow_rate = 0.0;
     double max_gas = 0.0;
@@ -356,7 +396,7 @@ CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &gr
         }
     }
     cfl.advection = p.dt_yr * max_outflow_rate;
-    if (!std::isfinite(cfl.advection) || cfl.advection > cfl.advection_limit) {
+    if (!std::isfinite(cfl.advection) || (enforce_advection_limit && cfl.advection > cfl.advection_limit)) {
         std::ostringstream message;
         message << std::setprecision(17) << "Advection CFL = " << cfl.advection
                 << " exceeds " << cfl.advection_limit

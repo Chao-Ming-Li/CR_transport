@@ -1,9 +1,10 @@
 #include "cross_section.hpp"
 #include "initialization.hpp"
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
-void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index) {
+void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index, bool thin_disk) {
     for (int k = 0; k < q.nrigidity(); ++k) {
         // Evaluate the example power-law source spectrum dn/dRg ~ Rg^-source_index at bin centers.
         const double dN_dRg = std::pow(Rg.center(k), -source_index);
@@ -11,6 +12,16 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
             const double R1 = grid.radial_centroid(i) - source_R;
             for (int j = 0; j < grid.nz(); ++j) {
                 const double Z1 = grid.z().center(j) - source_z;
+                if (thin_disk) {
+                    // Average the top-hat source over the intersected annular cell.
+                    const double inner = grid.R().face(i);
+                    const double outer = grid.R().face(i + 1);
+                    const double edge = std::clamp(source_R, inner, outer);
+                    const double height = std::clamp(source_z - grid.z().face(j), 0.0, grid.z().width(j));
+                    q(k, i, j) = ((edge - inner) / (outer - inner)) * ((edge + inner) / (outer + inner)) *
+                                 (height / grid.z().width(j)) * dN_dRg;
+                    continue;
+                }
                 q(k, i, j) = std::exp(-R1 * R1 / (source_width * source_width) - Z1 * Z1 / (source_width * source_width)) * dN_dRg;
             }
         }
