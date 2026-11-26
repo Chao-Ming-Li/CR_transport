@@ -12,10 +12,7 @@
 #include <iostream>
 #include <string>
 #include <stdexcept>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include <vector>
 
 int run_model(int argc, char **argv) {
     // 1. Read all run parameters from the configuration file and convert the physical units.
@@ -50,6 +47,23 @@ int run_model(int argc, char **argv) {
     Field3D source_profile(grid, Rg);
     initialize_CR_source(source_profile, grid, Rg, settings.source_R_kpc, settings.source_z_kpc, settings.source_width_kpc, settings.source_index,
                          settings.source_profile == "thin_disk");
+    // Injection touches only nonzero source cells: the thin disk fills one z
+    // layer inside source_R, a tiny fraction of the grid. Skipped cells would
+    // only receive +0.0. Indexes address the shared Field3D storage layout.
+    struct SourceCell {
+        std::size_t index;
+        double profile;
+    };
+    std::vector<SourceCell> source_cells;
+    for (int k = 0; k < source_profile.nrigidity(); ++k) {
+        for (int i = 0; i < grid.nR(); ++i) {
+            for (int j = 0; j < grid.nz(); ++j) {
+                const double profile = source_profile(k, i, j);
+                if (profile != 0.0)
+                    source_cells.push_back({static_cast<std::size_t>(&source_profile(k, i, j) - source_profile.data().data()), profile});
+            }
+        }
+    }
     Field2D gas(grid);
     initialize_gas(gas, nH, grid);
     Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
@@ -96,21 +110,11 @@ int run_model(int argc, char **argv) {
     const bool evolve_advection = settings.wind_km_per_s != 0.0;
     const bool evolve_momentum = evolve_advection || vA != 0.0;
     const bool evolve_nuclear = mode != "proton";
-    const int nrigidity = Rg.size();
-#ifdef _OPENMP
-    const int source_threads = std::min(omp_get_max_threads(), nrigidity);
-#endif
     for (int step = 0; step < steps; ++step) {
         for (int s = 0; s < count; ++s) {
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) num_threads(source_threads) if(source_threads > 1)
-#endif
-            for (int k = 0; k < nrigidity; ++k) {
-                for (int i = 0; i < grid.nR(); ++i) {
-                    for (int j = 0; j < grid.nz(); ++j) {
-                        density[s](k, i, j) += dt * source_rate * source_weights[s] * source_profile(k, i, j);
-                    }
-                }
+            double *values = density[s].data().data();
+            for (const SourceCell &cell : source_cells) {
+                values[cell.index] += dt * source_rate * source_weights[s] * cell.profile;
             }
             diffusion.advance(density[s]);
             if (evolve_advection && ((step + 1) % adv_interval == 0 || step + 1 == steps)) {
