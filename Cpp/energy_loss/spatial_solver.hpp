@@ -82,19 +82,20 @@ namespace cr_diffusion {
             std::vector<double> lower, upper, a, cp, inverse_pivot;
             explicit Axis(int n);
             void factor(double half_dt);
-            void solve(std::vector<double> &line) const;
+            void solve(double *line) const; // In place; length = number of cells.
         };
         SpatialGrid grid_;
         double D_, half_dt_;
         Axis radial_, vertical_;
         std::vector<Axis> rigidity_radial_, rigidity_vertical_;
         void initialize_axis(Axis &axis, double D, bool radial);
+        // Per-thread ADI intermediate state; planes are advanced in place.
         struct Workspace {
             explicit Workspace(const SpatialGrid &grid);
-            Field2D initial, intermediate, result, plane;
-            std::vector<double> line;
+            Field2D intermediate;
         };
-        void advance_plane(Field2D &density, const Axis &radial, const Axis &vertical, Workspace &work);
+        // plane: first stored value of a ghosted [R][z] plane (Field2D or Field3D layout).
+        void advance_plane(double *plane, const Axis &radial, const Axis &vertical, Workspace &work);
         std::vector<Workspace> work_;
     };
 

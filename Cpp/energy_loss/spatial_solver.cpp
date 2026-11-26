@@ -10,19 +10,31 @@
 
 namespace {
 
+    // plane points at the first stored value of an [R][z] plane with Field2D::NG
+    // ghost layers on every side (Field2D::data or a Field3D spatial plane).
+    // Every ghost value, corners included, is rewritten from physical cells.
+    void apply_boundary_conditions(double *plane, int nR, int nz) {
+        constexpr int NG = Field2D::NG;
+        const std::size_t stride = static_cast<std::size_t>(nz) + 2 * NG;
+        auto at = [&](int i, int j) -> double & {
+            return plane[static_cast<std::size_t>(i + NG) * stride + static_cast<std::size_t>(j + NG)];
+        };
+        for (int i = -NG; i < nR + NG; i++) {
+            at(i, nz) = 0.0;          // ghost cell in upper absorbing boundary in z
+            at(i, nz + 1) = 0.0;      // ghost cell in upper absorbing boundary in z
+            at(i, -1) = at(i, 0);     // ghost cell in lower reflecting boundary in z
+            at(i, -2) = at(i, 1);     // ghost cell in lower reflecting boundary in z
+        }
+        for (int j = -NG; j < nz + NG; j++) {
+            at(nR, j) = 0.0;          // ghost cell in outer absorbing boundary in R
+            at(nR + 1, j) = 0.0;      // ghost cell in outer absorbing boundary in R
+            at(-1, j) = at(0, j);     // ghost cell in inner reflecting boundary in R
+            at(-2, j) = at(1, j);     // ghost cell in inner reflecting boundary in R
+        }
+    }
+
     void apply_boundary_conditions(Field2D &ndis) {
-        for (int i = -Field2D::NG; i < ndis.nR() + Field2D::NG; i++) {
-            ndis(i, ndis.nz()) = 0.0;     // ghost cell in upper absorbing boundary in z
-            ndis(i, ndis.nz() + 1) = 0.0; // ghost cell in upper absorbing boundary in z
-            ndis(i, -1) = ndis(i, 0);     // ghost cell in lower reflecting boundary in z
-            ndis(i, -2) = ndis(i, 1);     // ghost cell in lower reflecting boundary in z
-        }
-        for (int j = -Field2D::NG; j < ndis.nz() + Field2D::NG; j++) {
-            ndis(ndis.nR(), j) = 0.0;     // ghost cell in outer absorbing boundary in R
-            ndis(ndis.nR() + 1, j) = 0.0; // ghost cell in outer absorbing boundary in R
-            ndis(-1, j) = ndis(0, j);     // ghost cell in inner reflecting boundary in R
-            ndis(-2, j) = ndis(1, j);     // ghost cell in inner reflecting boundary in R
-        }
+        apply_boundary_conditions(ndis.data.data(), ndis.nR(), ndis.nz());
     }
 
 } // namespace
@@ -237,7 +249,7 @@ namespace cr_diffusion {
         }
     }
 
-    void Solver::Axis::solve(std::vector<double> &line) const {
+    void Solver::Axis::solve(double *line) const {
         // Forward substitution followed by back substitution, entirely in-place.
         line[0] *= inverse_pivot[0];
         for (std::size_t k = 1; k < lower.size(); ++k) {
@@ -248,9 +260,7 @@ namespace cr_diffusion {
         }
     }
 
-    Solver::Workspace::Workspace(const SpatialGrid &grid)
-        : initial(grid), intermediate(grid), result(grid), plane(grid),
-          line(std::max(grid.nR(), grid.nz())) {}
+    Solver::Workspace::Workspace(const SpatialGrid &grid) : intermediate(grid) {}
 
     Solver::Solver(const SpatialGrid &grid, double D, double dt)
         : grid_(grid), D_(D), half_dt_(0.5 * dt), radial_(grid.nR()), vertical_(grid.nz()) {
@@ -277,17 +287,17 @@ namespace cr_diffusion {
             throw std::invalid_argument("Rigidity-dependent diffusion requires Field3D");
         if (D_ == 0.0 || half_dt_ == 0.0)
             return;
-        advance_plane(density, radial_, vertical_, work_.front());
+        advance_plane(density.data.data(), radial_, vertical_, work_.front());
     }
 
-    void Solver::advance_plane(Field2D &density, const Axis &radial, const Axis &vertical, Workspace &work) {
+    // Advances one ghosted [R][z] plane in place. Only the ADI intermediate
+    // state needs separate storage: stage 1 reads the plane, stage 2 overwrites it.
+    void Solver::advance_plane(double *plane, const Axis &radial, const Axis &vertical, Workspace &work) {
         const SpatialGrid &grid = grid_;
         const double half_dt = half_dt_;
-        Field2D &initial = work.initial;
         Field2D &intermediate = work.intermediate;
-        Field2D &result = work.result;
-        initial.data = density.data;
-        apply_boundary_conditions(initial);
+        // Ghosts of the input are rebuilt here, so stale caller ghosts are ignored.
+        apply_boundary_conditions(plane, grid.nR(), grid.nz());
         // Step 1: (I - dt/2 L_R) intermediate = (I + dt/2 L_z) initial.
         // Storage is [R][z] with z contiguous, so the radial systems at
         // consecutive z are swept together, one contiguous row segment per R.
@@ -297,7 +307,7 @@ namespace cr_diffusion {
             constexpr int block = 64;
             const int nR = grid.nR(), nz = grid.nz();
             const std::size_t stride = static_cast<std::size_t>(nz) + 2 * Field2D::NG;
-            const double *const in = initial.data.data() + Field2D::NG * stride + Field2D::NG;
+            const double *const in = plane + Field2D::NG * stride + Field2D::NG;
             double *const out = intermediate.data.data() + Field2D::NG * stride + Field2D::NG;
             const double *__restrict lower = vertical.lower.data();
             const double *__restrict upper = vertical.upper.data();
@@ -335,22 +345,27 @@ namespace cr_diffusion {
         }
         apply_boundary_conditions(intermediate);
 
-        // Step 2: (I - dt/2 L_z) result = (I + dt/2 L_R) intermediate.
-        for (int i = 0; i < grid.nR(); ++i) {
-            for (int j = 0; j < grid.nz(); ++j) {
-                const double radial_diffusion =
-                    radial.lower[i] * (intermediate(i - 1, j) - intermediate(i, j))
-                    + radial.upper[i] * (intermediate(i + 1, j) - intermediate(i, j));
-                work.line[j] = intermediate(i, j) + half_dt * radial_diffusion;
-            }
-            vertical.solve(work.line);
-            for (int j = 0; j < grid.nz(); ++j) {
-                result(i, j) = work.line[j];
+        // Step 2: (I - dt/2 L_z) plane = (I + dt/2 L_R) intermediate.
+        // Each physical row of the plane is filled with its RHS and solved in place.
+        {
+            const int nR = grid.nR(), nz = grid.nz();
+            const std::size_t stride = static_cast<std::size_t>(nz) + 2 * Field2D::NG;
+            const double *const mid = intermediate.data.data() + Field2D::NG * stride + Field2D::NG;
+            double *const out = plane + Field2D::NG * stride + Field2D::NG;
+            for (int i = 0; i < nR; ++i) {
+                const double *__restrict below = mid + (i - 1) * static_cast<std::ptrdiff_t>(stride);
+                const double *__restrict centre = mid + i * stride;
+                const double *__restrict above = mid + (i + 1) * stride;
+                double *__restrict row = out + i * stride;
+                const double lower = radial.lower[i], upper = radial.upper[i];
+                for (int j = 0; j < nz; ++j) {
+                    const double radial_diffusion = lower * (below[j] - centre[j]) + upper * (above[j] - centre[j]);
+                    row[j] = centre[j] + half_dt * radial_diffusion;
+                }
+                vertical.solve(row);
             }
         }
-        apply_boundary_conditions(result);
-
-        density.data.swap(result.data);
+        apply_boundary_conditions(plane, grid.nR(), grid.nz());
     }
 
     void Solver::advance(Field3D &density) {
@@ -372,13 +387,11 @@ namespace cr_diffusion {
 #else
             Workspace &work = work_.front();
 #endif
-            auto values = density.spatial_plane(k);
-            std::copy(values.begin(), values.end(), work.plane.data.begin());
+            double *plane = density.spatial_plane(k).data();
             if (rigidity_radial_.empty())
-                advance_plane(work.plane, radial_, vertical_, work);
+                advance_plane(plane, radial_, vertical_, work);
             else
-                advance_plane(work.plane, rigidity_radial_[k], rigidity_vertical_[k], work);
-            std::copy(work.plane.data.begin(), work.plane.data.end(), values.begin());
+                advance_plane(plane, rigidity_radial_[k], rigidity_vertical_[k], work);
         }
     }
 
