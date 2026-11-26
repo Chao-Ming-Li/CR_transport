@@ -289,16 +289,48 @@ namespace cr_diffusion {
         initial.data = density.data;
         apply_boundary_conditions(initial);
         // Step 1: (I - dt/2 L_R) intermediate = (I + dt/2 L_z) initial.
-        for (int j = 0; j < grid.nz(); ++j) {
-            for (int i = 0; i < grid.nR(); ++i) {
-                const double vertical_diffusion =
-                    vertical.lower[j] * (initial(i, j - 1) - initial(i, j))
-                    + vertical.upper[j] * (initial(i, j + 1) - initial(i, j));
-                work.line[i] = initial(i, j) + half_dt * vertical_diffusion;
-            }
-            radial.solve(work.line);
-            for (int i = 0; i < grid.nR(); ++i) {
-                intermediate(i, j) = work.line[i];
+        // Storage is [R][z] with z contiguous, so the radial systems at
+        // consecutive z are swept together, one contiguous row segment per R.
+        // They share the radial Thomas factors; arithmetic matches Axis::solve.
+        // Blocks in z keep the active columns in cache between the two sweeps.
+        {
+            constexpr int block = 64;
+            const int nR = grid.nR(), nz = grid.nz();
+            const std::size_t stride = static_cast<std::size_t>(nz) + 2 * Field2D::NG;
+            const double *const in = initial.data.data() + Field2D::NG * stride + Field2D::NG;
+            double *const out = intermediate.data.data() + Field2D::NG * stride + Field2D::NG;
+            const double *__restrict lower = vertical.lower.data();
+            const double *__restrict upper = vertical.upper.data();
+            for (int j0 = 0; j0 < nz; j0 += block) {
+                const int j1 = std::min(nz, j0 + block);
+                // Forward elimination, with the explicit vertical half step as RHS.
+                for (int i = 0; i < nR; ++i) {
+                    const double *__restrict c = in + i * stride;
+                    double *__restrict o = out + i * stride;
+                    const double *__restrict previous = out + (i > 0 ? i - 1 : 0) * stride;
+                    const double a = i > 0 ? radial.a[i] : 0.0;
+                    const double inverse_pivot = radial.inverse_pivot[i];
+                    if (i == 0) {
+                        for (int j = j0; j < j1; ++j) {
+                            const double rhs = c[j] + half_dt * (lower[j] * (c[j - 1] - c[j]) + upper[j] * (c[j + 1] - c[j]));
+                            o[j] = rhs * inverse_pivot;
+                        }
+                    } else {
+                        for (int j = j0; j < j1; ++j) {
+                            const double rhs = c[j] + half_dt * (lower[j] * (c[j - 1] - c[j]) + upper[j] * (c[j + 1] - c[j]));
+                            o[j] = (rhs - a * previous[j]) * inverse_pivot;
+                        }
+                    }
+                }
+                // Back substitution.
+                for (int i = nR - 2; i >= 0; --i) {
+                    double *__restrict o = out + i * stride;
+                    const double *__restrict next = out + (i + 1) * stride;
+                    const double cp = radial.cp[i];
+                    for (int j = j0; j < j1; ++j) {
+                        o[j] -= cp * next[j];
+                    }
+                }
             }
         }
         apply_boundary_conditions(intermediate);
