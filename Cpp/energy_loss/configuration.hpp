@@ -32,6 +32,8 @@ struct ModelParameters {
     double vA_km_per_s;
     double nH_cm3;
     std::string gas_profile = "uniform";
+    bool cgm = false;
+    bool local_bubble = false;
     double helium_enhancement;
     double source_rate;
     double wind_km_per_s;

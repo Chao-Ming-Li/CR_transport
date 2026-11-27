@@ -3,12 +3,13 @@
 #include "field.hpp"
 #include <string>
 
-void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index, bool thin_disk = false);
+void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index, const std::string &profile = "gaussian");
 // vR must be RadialFace and vZ must be VerticalFace.
 void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
                               double wind_km_per_s, const std::string &profile,
                               double reference_kpc, double half_angle_deg);
-void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid, bool multiphase = false);
+void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid, const std::string &profile = "uniform",
+                    bool cgm = false, bool local_bubble = false);
 
 namespace cr_diffusion {
 

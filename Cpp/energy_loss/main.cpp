@@ -46,10 +46,8 @@ int run_model(int argc, char **argv) {
     std::vector<Field3D> density(count, Field3D(grid, Rg));
     Field3D source_profile(grid, Rg);
     initialize_CR_source(source_profile, grid, Rg, settings.source_R_kpc, settings.source_z_kpc, settings.source_width_kpc, settings.source_index,
-                         settings.source_profile == "thin_disk");
-    // Injection touches only nonzero source cells: the thin disk fills one z
-    // layer inside source_R, a tiny fraction of the grid. Skipped cells would
-    // only receive +0.0. Indexes address the shared Field3D storage layout.
+                         settings.source_profile);
+    // Store the nonzero injection terms using the shared Field3D storage layout.
     struct SourceCell {
         std::size_t index;
         double profile;
@@ -65,7 +63,7 @@ int run_model(int argc, char **argv) {
         }
     }
     Field2D gas(grid);
-    initialize_gas(gas, nH, grid, settings.gas_profile == "galactic_multiphase");
+    initialize_gas(gas, nH, grid, settings.gas_profile, settings.cgm, settings.local_bubble);
     Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
     initialize_wind_velocity(vR, vZ, grid, settings.wind_km_per_s, settings.wind_profile,
                              settings.wind_reference_kpc, settings.wind_half_angle_deg);

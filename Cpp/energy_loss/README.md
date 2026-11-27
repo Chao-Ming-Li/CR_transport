@@ -202,9 +202,44 @@ uses the remaining duration. Both intervals default to one if omitted.
 The explicit advection CFL check uses the scheduled advection step.
 
 
-### Gas profile
+### Gas and source profiles
 
-`gas_profile = uniform` uses `nH_cm3` everywhere. Set
-`gas_profile = galactic_multiphase` to use the legacy H2, HI and HII
-profiles sampled at cell centres, with hydrogen-nucleus density
-`2*nH2 + nHI + nHII`. The HII component is bounded below by zero.
+| `gas_profile` | Base hydrogen-nucleus density |
+|---|---|
+| `uniform` | Constant `nH_cm3` throughout the domain. |
+| `McMillan` | Molecular and atomic hydrogen from the former CN_ADI `-1` profile. |
+| `Bronfferr` | Molecular and atomic hydrogen from `-2`, including its radial CO factor. |
+| `Nakanishi` | Molecular and atomic hydrogen from `-3`, including its radial CO factor. |
+
+`CGM = true` adds the spherical ionized hydrogen profile from `-1` to
+any base profile. `local_bubble = true` then sets the total density to
+0.05 cm⁻³ for the fraction of each annular cell inside 7.8–8.2 kpc
+and within 0.2 kpc of the midplane. Both switches default to `false`.
+Outside of the bubble overlay, background formulas are evaluated at cell
+centres. The Nakanishi atomic scale-height fit changes sign near 87 kpc.
+
+To reproduce the former C++ profiles, use `McMillan` with both switches
+on for `-1`, or with only `CGM` on for `galactic_multiphase`. For `-2`
+and `-3`, select the corresponding named profile with only
+`local_bubble` on.
+
+| `source_profile` | Spatial injection |
+|---|---|
+| `thin_disk` | Uniform disk with radius `source_R_kpc` and half-height `source_z_kpc`. |
+| `gaussian` | Gaussian centred at `source_R_kpc`, `source_z_kpc`, with `source_width_kpc`. |
+| `snr` | DRAGON2 Case–Bhattacharya SNR profile. |
+| `pulsar` | DRAGON2 Lorimer pulsar profile. |
+
+The last two options use the axisymmetric radial form
+`(R/R_sun)^a * exp[-b*(R-R_sun)/R_sun]`, with `(a,b)=(1.69,3.33)`
+for SNRs and `(1.9,5.0)` for pulsars, adopting `R_sun=8.5 kpc`.
+Their radial cutoff is 15 kpc and both have an exponential vertical
+scale height of 0.2 kpc. The vertical exponential is cell averaged and
+cells split by the cutoff use the volume fraction on its inner side.
+The continuous profiles have unit spatial factor at the solar radius
+on the midplane. To compare models at fixed integrated injection, adjust
+`source_rate` for the integral of the spatial factor over the domain.
+All source models use the same rigidity power law and isotope weights.
+
+See [DRAGON2 I, Appendix C](https://arxiv.org/abs/1607.07886) and
+[the DRAGON2 source implementation](https://github.com/cosmicrays/DRAGON2-Beta_version/blob/master/sources.cc).

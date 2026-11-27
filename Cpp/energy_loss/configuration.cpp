@@ -74,6 +74,12 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
             p.gas_profile = value;
             continue;
         }
+        else if (key == "CGM" || key == "local_bubble") {
+            if (value != "true" && value != "false")
+                throw std::runtime_error("Expected true or false for " + key);
+            (key == "CGM" ? p.cgm : p.local_bubble) = value == "true";
+            continue;
+        }
         else if (key == "nH_cm3") number >> p.nH_cm3;
         else if (key == "helium_enhancement") number >> p.helium_enhancement;
         else if (key == "source_rate") number >> p.source_rate;
@@ -146,7 +152,8 @@ void validate_model_parameters(const ModelParameters &p) {
         throw std::runtime_error("Require R_growth and z_growth in [1.01, 1.05]");
     if (p.total_time_yr && (!std::isfinite(*p.total_time_yr) || *p.total_time_yr <= 0.0))
         throw std::runtime_error("Require finite total_time_yr > 0");
-    if (p.source_profile != "gaussian" && p.source_profile != "thin_disk")
+    if (p.source_profile != "gaussian" && p.source_profile != "thin_disk" &&
+        p.source_profile != "snr" && p.source_profile != "pulsar")
         throw std::runtime_error("Unknown source_profile: " + p.source_profile);
     if (p.source_profile == "thin_disk" && (p.source_R_kpc <= 0.0 || p.source_z_kpc <= 0.0))
         throw std::runtime_error("Require positive thin-disk radius and half-height");
@@ -158,7 +165,8 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!std::isfinite(p.D0_cm2_per_s)) throw std::runtime_error("Nonfinite parameter: D0_cm2_per_s");
     if (!std::isfinite(p.delta)) throw std::runtime_error("Nonfinite parameter: delta");
     if (!std::isfinite(p.vA_km_per_s)) throw std::runtime_error("Nonfinite parameter: vA_km_per_s");
-    if (p.gas_profile != "uniform" && p.gas_profile != "galactic_multiphase")
+    if (p.gas_profile != "uniform" && p.gas_profile != "McMillan" &&
+        p.gas_profile != "Bronfferr" && p.gas_profile != "Nakanishi")
         throw std::runtime_error("Unknown gas_profile: " + p.gas_profile);
     if (!std::isfinite(p.nH_cm3)) throw std::runtime_error("Nonfinite parameter: nH_cm3");
     if (!std::isfinite(p.helium_enhancement)) throw std::runtime_error("Nonfinite parameter: helium_enhancement");
@@ -210,6 +218,8 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "delta = " << p.delta << '\n';
     output << "vA_km_per_s = " << p.vA_km_per_s << '\n';
     output << "gas_profile = " << p.gas_profile << '\n';
+    output << "CGM = " << std::boolalpha << p.cgm << '\n';
+    output << "local_bubble = " << p.local_bubble << '\n';
     output << "nH_cm3 = " << p.nH_cm3 << '\n';
     output << "helium_enhancement = " << p.helium_enhancement << '\n';
     output << "source_rate = " << p.source_rate << '\n';
@@ -240,6 +250,9 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "\nD0_cm2_per_s_at_1GV=" << p.D0_cm2_per_s
                << "\nD0_kpc2_per_yr_at_1GV=" << D0 << "\ndelta=" << p.delta << "\nvA_km_per_s=" << p.vA_km_per_s
                << "\ngas_profile=" << p.gas_profile
+               << "\nCGM=" << std::boolalpha << p.cgm
+               << "\nlocal_bubble=" << p.local_bubble
+               << "\nsource_profile=" << p.source_profile
                << "\nnH_cm-3=" << p.nH_cm3 << "\nhelium_enhancement=" << p.helium_enhancement << "\nsource_rate=" << p.source_rate
                << "\nspatial_grid=" << p.nR << 'x' << p.nz << ", R=[0," << p.R_max_kpc << "], z=[0," << p.z_max_kpc << "] kpc"
                << "\nrigidity_grid=" << p.nRg << " logarithmic bins, [" << p.Rg_min_GV << ',' << p.Rg_max_GV << "] GV"
