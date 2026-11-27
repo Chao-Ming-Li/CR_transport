@@ -31,6 +31,7 @@ struct ModelParameters {
     double delta;
     double vA_km_per_s;
     double nH_cm3;
+    std::string gas_profile = "uniform";
     double helium_enhancement;
     double source_rate;
     double wind_km_per_s;

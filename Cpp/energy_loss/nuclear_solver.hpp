@@ -12,7 +12,7 @@ namespace cr_nuclear {
     // Piecewise-constant parent bins are conservatively mapped to daughter bins.
     // Products outside the rigidity domain escape; no renormalization is applied.
     // Backward Euler, parents before daughters: first-order time accuracy.
-    // No radioactive decay, ionization, or proton reactions are included.
+    // Includes Be10 beta decay to B10; ionization and proton reactions are omitted.
     class Solver {
     public:
         Solver(const SpatialGrid &grid, const RgGrid &Rg, const Field2D &gas, const std::vector<cross_section::Isotope> &isotopes, double dt, double helium_enhancement);
@@ -25,13 +25,15 @@ namespace cr_nuclear {
         struct Transfer {
             int parent; // Position in the selected isotope list.
             int parent_bin, daughter_bin;
-            double rate; // cm^3/yr, including the conservative bin mapping.
+            double rate; // cm^3/yr for collisions or 1/yr for decay, including bin overlap.
+            bool decay;
         };
         int nR_, nz_, nRg_, count_;
         double dt_;
         Field2D gas_;
         Field3D source_;
         std::vector<int> order_; // Selected field positions sorted in parent-to-daughter order.
+        std::vector<double> decay_; // [species][rigidity], 1/yr.
         std::vector<double> destruction_; // [species][rigidity], cm^3/yr.
         std::vector<std::vector<Transfer>> transfers_; // Grouped by daughter.
         void add_production(int daughter, const std::vector<Field3D> &density, Field3D &source) const;

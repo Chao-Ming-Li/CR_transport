@@ -105,7 +105,9 @@ volume = np.pi * np.diff(R_faces**2)[:, None] * np.diff(z_faces)[None, :]   # �
 
 质子已加入核素列表，但原截面表没有质子反应数据，对应行和列为零，
 因此 `proton` 模式求解纯输运与已有动量演化。
-Be10、Be7 等目前仅按表进行碰撞反应，不包含放射性衰变。
+Be10 以静止系半衰期 1.387 Myr 衰变，按 Lorentz 因子修正实验室系衰变率。
+忽略反冲时 B10 刚度约为 Be10 的 0.8 倍，按刚度单元重叠守恒分配。
+Be7 的电子俘获暂未建模。
 当前能损仅含原有绝热项，不含电离、库仑或强子连续能损。
 现有十核素截面数值保持不变，未引入新的实验截面或能量依赖。
 
@@ -198,3 +200,11 @@ base step. `advection_interval` and `momentum_interval` specify how many
 base steps to accumulate before advancing each operator. The last update
 uses the remaining duration. Both intervals default to one if omitted.
 The explicit advection CFL check uses the scheduled advection step.
+
+
+### Gas profile
+
+`gas_profile = uniform` uses `nH_cm3` everywhere. Set
+`gas_profile = galactic_multiphase` to use the legacy H2, HI and HII
+profiles sampled at cell centres, with hydrogen-nucleus density
+`2*nH2 + nHI + nHII`. The HII component is bounded below by zero.

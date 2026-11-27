@@ -70,6 +70,10 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "D0_cm2_per_s") number >> p.D0_cm2_per_s;
         else if (key == "delta") number >> p.delta;
         else if (key == "vA_km_per_s") number >> p.vA_km_per_s;
+        else if (key == "gas_profile") {
+            p.gas_profile = value;
+            continue;
+        }
         else if (key == "nH_cm3") number >> p.nH_cm3;
         else if (key == "helium_enhancement") number >> p.helium_enhancement;
         else if (key == "source_rate") number >> p.source_rate;
@@ -154,6 +158,8 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!std::isfinite(p.D0_cm2_per_s)) throw std::runtime_error("Nonfinite parameter: D0_cm2_per_s");
     if (!std::isfinite(p.delta)) throw std::runtime_error("Nonfinite parameter: delta");
     if (!std::isfinite(p.vA_km_per_s)) throw std::runtime_error("Nonfinite parameter: vA_km_per_s");
+    if (p.gas_profile != "uniform" && p.gas_profile != "galactic_multiphase")
+        throw std::runtime_error("Unknown gas_profile: " + p.gas_profile);
     if (!std::isfinite(p.nH_cm3)) throw std::runtime_error("Nonfinite parameter: nH_cm3");
     if (!std::isfinite(p.helium_enhancement)) throw std::runtime_error("Nonfinite parameter: helium_enhancement");
     if (!std::isfinite(p.source_rate)) throw std::runtime_error("Nonfinite parameter: source_rate");
@@ -203,6 +209,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "D0_cm2_per_s = " << p.D0_cm2_per_s << '\n';
     output << "delta = " << p.delta << '\n';
     output << "vA_km_per_s = " << p.vA_km_per_s << '\n';
+    output << "gas_profile = " << p.gas_profile << '\n';
     output << "nH_cm3 = " << p.nH_cm3 << '\n';
     output << "helium_enhancement = " << p.helium_enhancement << '\n';
     output << "source_rate = " << p.source_rate << '\n';
@@ -232,13 +239,14 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "mode=" << p.mode << "\nsteps=" << p.steps << "\ndt_yr=" << p.dt_yr << "\ntime_yr=" << p.steps * p.dt_yr
                << "\nD0_cm2_per_s_at_1GV=" << p.D0_cm2_per_s
                << "\nD0_kpc2_per_yr_at_1GV=" << D0 << "\ndelta=" << p.delta << "\nvA_km_per_s=" << p.vA_km_per_s
+               << "\ngas_profile=" << p.gas_profile
                << "\nnH_cm-3=" << p.nH_cm3 << "\nhelium_enhancement=" << p.helium_enhancement << "\nsource_rate=" << p.source_rate
                << "\nspatial_grid=" << p.nR << 'x' << p.nz << ", R=[0," << p.R_max_kpc << "], z=[0," << p.z_max_kpc << "] kpc"
                << "\nrigidity_grid=" << p.nRg << " logarithmic bins, [" << p.Rg_min_GV << ',' << p.Rg_max_GV << "] GV"
                << "\nspatial_boundaries=reflecting lower, zero outer ghost density"
                << "\nrigidity_boundaries=adiabatic outflow, zero diffusive flux"
                << "\nnuclear_method=backward Euler, straight-ahead, constant cross sections"
-               << "\nproton_reactions=not modeled\nradioactive_decay=not modeled\n";
+               << "\nproton_reactions=not modeled\nradioactive_decay=Be10 to B10 (when selected)\n";
     for (std::size_t s = 0; s < isotopes.size(); ++s) {
         parameters << "source_weight_" << cross_section::nuclide(isotopes[s]).name << '=' << p.source_weights[s] << '\n';
     }

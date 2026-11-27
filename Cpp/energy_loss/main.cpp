@@ -65,7 +65,7 @@ int run_model(int argc, char **argv) {
         }
     }
     Field2D gas(grid);
-    initialize_gas(gas, nH, grid);
+    initialize_gas(gas, nH, grid, settings.gas_profile == "galactic_multiphase");
     Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
     initialize_wind_velocity(vR, vZ, grid, settings.wind_km_per_s, settings.wind_profile,
                              settings.wind_reference_kpc, settings.wind_half_angle_deg);

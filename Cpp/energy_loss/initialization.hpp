@@ -8,7 +8,7 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
 void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
                               double wind_km_per_s, const std::string &profile,
                               double reference_kpc, double half_angle_deg);
-void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid);
+void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid, bool multiphase = false);
 
 namespace cr_diffusion {
 

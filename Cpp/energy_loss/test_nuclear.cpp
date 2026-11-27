@@ -101,6 +101,31 @@ int main() {
     for (int s = 0; s < 3; ++s) {
         check(std::equal(q[s].data().begin(), q[s].data().end(), before[s].data().begin()));
     }
+    // Vacuum beta decay with reversed input order and an in-domain daughter.
+    std::vector<Field3D> radioactive(2, Field3D(grid, Rg));
+    radioactive[1](k0, 0, 0) = 1.0;
+    constexpr double decay_dt = 1e6;
+    const double gamma = std::hypot(1.0, 0.4 * Rg.center(k0) /
+                                  physical_constants::nucleon_rest_energy_GeV);
+    const double lambda = std::log(2.0) / (1.387e6 * gamma);
+    cr_nuclear::Solver decay(grid, Rg, gas, {Isotope::B10, Isotope::Be10}, decay_dt, 1.0);
+    auto production = std::vector<Field3D>(2, Field3D(grid, Rg));
+    auto loss = production;
+    decay.calculate_terms(radioactive, production, loss);
+    check(std::abs(loss[1](k0, 0, 0) / lambda - 1.0) < 1e-14);
+    decay.advance(radioactive);
+    const double remaining = 1.0 / (1.0 + decay_dt * lambda);
+    check(std::abs(radioactive[1](k0, 0, 0) - remaining) < 1e-14);
+    double daughter_number = 0.0;
+    for (int k = 0; k < Rg.size(); ++k) {
+        const double overlap = std::max(0.0, std::min(Rg.face(k+1), 0.8 * Rg.face(k0+1))
+                                           - std::max(Rg.face(k), 0.8 * Rg.face(k0)));
+        const double expected = lambda * overlap / (0.8 * Rg.width(k));
+        check(std::abs(production[0](k, 0, 0) - expected) < 1e-20);
+        daughter_number += radioactive[0](k, 0, 0) * Rg.width(k);
+    }
+    check(std::abs(daughter_number / Rg.width(k0) - (1.0 - remaining)) < 1e-14);
+
     std::vector<Field3D> proton(1, Field3D(grid, Rg));
     proton[0](k0,0,0) = 1.0;
     for (double &value : gas.data) value = 1.0;

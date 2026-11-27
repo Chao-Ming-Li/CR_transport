@@ -63,11 +63,27 @@ void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
     }
 }
 
-void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid) {
-    // Uniform cell-centered gas density, independent of position.
+void initialize_gas(Field2D &ndis_H, const double nH, const SpatialGrid &grid, bool multiphase) {
     for (int i = 0; i < grid.nR(); ++i) {
         for (int j = 0; j < grid.nz(); ++j) {
-            ndis_H(i, j) = nH;
+            if (!multiphase) {
+                ndis_H(i, j) = nH;
+                continue;
+            }
+            const double R = grid.radial_centroid(i);
+            const double z = grid.z().center(j);
+            const double x = std::hypot(R, z) / 20.0;
+            // Legacy diffusion_func.c profiles; count two H nuclei per H2 molecule.
+            constexpr double normalization = 40.46285;
+            const double h2_scale = std::cosh(z / 0.090);
+            const double hi_scale = std::cosh(z / 0.170);
+            const double h2 = normalization * 2200.0 / (4.0 * 45.0) *
+                std::exp(-12.0 / R - R / 1.5) / (h2_scale * h2_scale);
+            const double hi = normalization * 53.0 / (4.0 * 85.0) *
+                std::exp(-4.0 / R - R / 7.0) / (hi_scale * hi_scale);
+            const double log_ratio = x == 0.0 ? 1.0 : std::log1p(x) / x;
+            const double hii = 0.00015 * std::max(0.0, 3.7 * log_ratio - 0.0277);
+            ndis_H(i, j) = 2.0 * h2 + hi + hii;
         }
     }
 }

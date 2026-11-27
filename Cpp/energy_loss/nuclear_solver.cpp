@@ -12,7 +12,7 @@ namespace cr_nuclear {
 
     Solver::Solver(const SpatialGrid &grid, const RgGrid &Rg, const Field2D &gas, const std::vector<cross_section::Isotope> &isotopes, double dt, double helium_enhancement)
         : nR_(grid.nR()), nz_(grid.nz()), nRg_(Rg.size()), count_(static_cast<int>(isotopes.size())), dt_(dt), gas_(gas),
-          source_(grid, Rg), order_(count_), destruction_(count_ * nRg_), transfers_(count_) {
+          source_(grid, Rg), order_(count_), decay_(count_ * nRg_), destruction_(count_ * nRg_), transfers_(count_) {
 
         // s,d index the selected fields; id,daughter_id index the cross-section table.
         // A selected position need not equal the corresponding table index.
@@ -28,12 +28,19 @@ namespace cr_nuclear {
                 const double beta = p_per_nucleon / std::sqrt(p_per_nucleon * p_per_nucleon + mass * mass);
                 // Effective speed in cm/yr includes the optional helium enhancement.
                 const double effective_speed = beta * physical_constants::speed_of_light_cm_s * physical_constants::seconds_per_year * helium_enhancement;
+                if (isotopes[s] == cross_section::Isotope::Be10) {
+                    constexpr double half_life_yr = 1.387e6; // Korschinek + Chmeleff (2010).
+                    const double gamma = std::hypot(1.0, p_per_nucleon / mass);
+                    decay_[s * nRg_ + k] = std::log(2.0) / (half_life_yr * gamma);
+                }
                 destruction_[s * nRg_ + k] = effective_speed * cross_section::sigma[id][id];
 
                 // Map each parent interval to daughter rigidity at fixed energy/nucleon.
                 for (int d = 0; d < count_; ++d) {
                     const int daughter_id = static_cast<int>(cross_section::index(isotopes[d]));
-                    if (id == daughter_id || cross_section::sigma[id][daughter_id] == 0.0)
+                    const bool decay = isotopes[s] == cross_section::Isotope::Be10 &&
+                                       isotopes[d] == cross_section::Isotope::B10;
+                    if (id == daughter_id || (!decay && cross_section::sigma[id][daughter_id] == 0.0))
                         continue;
                     const cross_section::Nuclide &daughter = cross_section::nuclide(isotopes[d]);
                     const double parent_A_over_Z = static_cast<double>(parent.mass_number) / parent.charge;
@@ -46,19 +53,25 @@ namespace cr_nuclear {
                         if (overlap > 0.0) {
                             // q_d = q_p/alpha; overlap/width averages over the daughter bin.
                             // Only in-domain overlaps are retained, without renormalization.
-                            const double rate = effective_speed * cross_section::sigma[id][daughter_id] * overlap / (alpha * Rg.width(l));
-                            transfers_[d].push_back({s, k, l, rate});
+                            const double rate = decay ? decay_[s * nRg_ + k] : effective_speed * cross_section::sigma[id][daughter_id];
+                            transfers_[d].push_back({s, k, l, rate * overlap / (alpha * Rg.width(l)), decay});
                         }
                     }
                 }
             }
         }
 
-        // sigma is upper triangular in table order. This also accepts a caller's
-        // arbitrary subset/order without changing the ordering of output fields.
+        // Fragmentation is triangular in table order. Move Be10 before B10
+        // to include the decay parent in the same backward-Euler step.
+        const auto rank = [](cross_section::Isotope isotope) {
+            using cross_section::Isotope;
+            if (isotope == Isotope::Be10) return cross_section::index(Isotope::B10);
+            if (isotope == Isotope::B10) return cross_section::index(Isotope::Be10);
+            return cross_section::index(isotope);
+        };
         for (int s = 0; s < count_; ++s) {
             for (int t = s + 1; t < count_; ++t) {
-                if (cross_section::index(isotopes[order_[t]]) < cross_section::index(isotopes[order_[s]]))
+                if (rank(isotopes[order_[t]]) < rank(isotopes[order_[s]]))
                     std::swap(order_[s], order_[t]);
             }
         }
@@ -69,7 +82,7 @@ namespace cr_nuclear {
         for (const Transfer &transfer : transfers_[daughter]) {
             for (int i = 0; i < nR_; ++i) {
                 for (int j = 0; j < nz_; ++j) {
-                    source(transfer.daughter_bin, i, j) += gas_(i, j) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
+                    source(transfer.daughter_bin, i, j) += (transfer.decay ? 1.0 : gas_(i, j)) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
                 }
             }
         }
@@ -82,7 +95,7 @@ namespace cr_nuclear {
             for (int k = 0; k < nRg_; ++k) {
                 for (int i = 0; i < nR_; ++i) {
                     for (int j = 0; j < nz_; ++j) {
-                        loss[s](k, i, j) = gas_(i, j) * destruction_[s * nRg_ + k] * density[s](k, i, j);
+                        loss[s](k, i, j) = (gas_(i, j) * destruction_[s * nRg_ + k] + decay_[s * nRg_ + k]) * density[s](k, i, j);
                     }
                 }
             }
@@ -107,12 +120,12 @@ namespace cr_nuclear {
                 }
                 for (const Transfer &transfer : transfers_[s]) {
                     for (int j = 0; j < nz_; ++j) {
-                        source_(transfer.daughter_bin, i, j) += gas_(i, j) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
+                        source_(transfer.daughter_bin, i, j) += (transfer.decay ? 1.0 : gas_(i, j)) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
                     }
                 }
                 for (int k = 0; k < nRg_; ++k) {
                     for (int j = 0; j < nz_; ++j) {
-                        const double rate = gas_(i, j) * destruction_[s * nRg_ + k];
+                        const double rate = gas_(i, j) * destruction_[s * nRg_ + k] + decay_[s * nRg_ + k];
                         density[s](k, i, j) = (density[s](k, i, j) + dt_ * source_(k, i, j)) / (1.0 + dt_ * rate);
                     }
                 }
