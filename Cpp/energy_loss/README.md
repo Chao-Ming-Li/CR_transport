@@ -234,8 +234,10 @@ The last two options use the axisymmetric radial form
 `(R/R_sun)^a * exp[-b*(R-R_sun)/R_sun]`, with `(a,b)=(1.69,3.33)`
 for SNRs and `(1.9,5.0)` for pulsars, adopting `R_sun=8.5 kpc`.
 Their radial cutoff is 15 kpc and both have an exponential vertical
-scale height of 0.2 kpc. The vertical exponential is cell averaged and
-cells split by the cutoff use the volume fraction on its inner side.
+scale height of 0.2 kpc, truncated at 2 kpc above and below the midplane.
+Cells crossing the vertical cutoff integrate only the part inside it,
+divided by the full cell width. The omitted exponential tail is about
+4.54e-5 of the total injection in an unbounded vertical domain.
 The continuous profiles have unit spatial factor at the solar radius
 on the midplane. To compare models at fixed integrated injection, adjust
 `source_rate` for the integral of the spatial factor over the domain.

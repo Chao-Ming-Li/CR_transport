@@ -25,6 +25,7 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
     constexpr double solar_radius = 8.5;
     constexpr double disk_cutoff = 15.0;
     constexpr double scale_height = 0.2;
+    constexpr double z_cut = 2.0; // kpc, for the SNR and pulsar profiles
     const bool snr = profile == "snr";
     for (int i = 0; i < grid.nR(); ++i) {
         const double R = grid.radial_centroid(i);
@@ -51,9 +52,10 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
                 spatial(i, j) = std::exp(-dR * dR / (source_width * source_width) -
                     dz * dz / (source_width * source_width));
             } else {
-                // Average the exponential exactly over the vertical cell.
+                // Integrate only the portion below the cutoff and average over the full cell.
+                const double active_width = std::clamp(z_cut - lower, 0.0, width);
                 spatial(i, j) = radial_source * std::exp(-lower / scale_height) *
-                    (-std::expm1(-width / scale_height)) * scale_height / width;
+                    (-std::expm1(-active_width / scale_height)) * scale_height / width;
             }
         }
     }
