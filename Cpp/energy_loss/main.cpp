@@ -4,6 +4,7 @@
 #include "spatial_solver.hpp"
 #include "momentum_solver.hpp"
 #include "nuclear_solver.hpp"
+#include "pp_solver.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,8 @@ int run_model(int argc, char **argv) {
     // 1. Read all run parameters from the configuration file and convert the physical units.
     if (argc > 2)
         throw std::runtime_error("Usage: cr_solver [model.cfg]");
-    ModelParameters settings = read_model_parameters(argc == 2 ? argv[1] : "model.cfg");
+    const std::filesystem::path config_path = argc == 2 ? argv[1] : "model.cfg";
+    ModelParameters settings = read_model_parameters(config_path);
     const std::string &mode = settings.mode;
     const std::filesystem::path output_directory = settings.output_directory;
     const double D0 = settings.D0_cm2_per_s * physical_constants::seconds_per_year / (physical_constants::cm_per_kpc * physical_constants::cm_per_kpc);
@@ -86,7 +88,7 @@ int run_model(int argc, char **argv) {
     }
     const int steps = settings.steps;
     const double dt = settings.dt_yr;
-    const CFLNumbers cfl = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes);
+    CFLNumbers cfl = calculate_cfl_numbers(settings, grid, Rg, vR, vZ, gas, model, isotopes);
 
     // Cache the fixed grids, coefficients and timestep in each solver.
     const int adv_interval = settings.advection_interval;
@@ -101,6 +103,29 @@ int run_model(int argc, char **argv) {
     cr_momentum::Solver momentum_tail(grid, Rg, vR, vZ, model, dt * (steps % mom_interval),
                                       cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
     cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt, helium_enhancement);
+
+    // pp runs every pp_interval base steps with a tail step at the end, like momentum.
+    const int pp_interval = settings.pp_interval;
+    std::optional<cr_pp::Solver> pp, pp_tail;
+    const auto proton = std::find(isotopes.begin(), isotopes.end(), cross_section::Isotope::Proton);
+    if (settings.pp_loss_model != "off") {
+        if (proton == isotopes.end())
+            throw std::runtime_error("pp_loss_model requires a proton species");
+        const bool discrete = settings.pp_loss_model == "discrete";
+        if (discrete)
+            settings.pp_kernel_file = std::filesystem::absolute(
+                config_path.parent_path() / settings.pp_kernel_file).lexically_normal().string();
+        const auto initialize_pp = [&](std::optional<cr_pp::Solver> &solver, double duration) {
+            if (discrete)
+                solver.emplace(Rg, gas, duration, settings.pp_kernel_file);
+            else
+                solver.emplace(Rg, gas, duration);
+        };
+        initialize_pp(pp, dt * std::min(steps, pp_interval));
+        if (steps > pp_interval && steps % pp_interval != 0)
+            initialize_pp(pp_tail, dt * (steps % pp_interval));
+        cfl.pp_loss = pp->max_loss();
+    }
 
     // 5. Evolve: source -> diffusion -> advection -> momentum -> nuclear reactions.
     // Sequential splitting and nuclear backward Euler give first-order time accuracy.
@@ -126,6 +151,10 @@ int run_model(int argc, char **argv) {
         }
         if (evolve_nuclear) {
             nuclear.advance(density);
+        }
+        if (pp && ((step + 1) % pp_interval == 0 || step + 1 == steps)) {
+            auto &solver = (step + 1) % pp_interval == 0 || !pp_tail ? *pp : *pp_tail;
+            solver.advance(density[proton - isotopes.begin()]);
         }
     }
 

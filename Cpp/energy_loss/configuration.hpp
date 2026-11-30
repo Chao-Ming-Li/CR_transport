@@ -16,6 +16,7 @@ struct ModelParameters {
     int steps;
     int advection_interval = 1;
     int momentum_interval = 1;
+    int pp_interval = 0; // Base steps per pp update; defaults to momentum_interval.
     int nR;
     int nz;
     double R_growth = 1.03;
@@ -35,6 +36,8 @@ struct ModelParameters {
     bool cgm = false;
     bool local_bubble = false;
     double helium_enhancement;
+    std::string pp_loss_model = "off";
+    std::string pp_kernel_file; // Required for the discrete model.
     double source_rate;
     double wind_km_per_s;
     std::string wind_profile = "z_constant";
@@ -59,6 +62,7 @@ struct CFLNumbers {
     double adiabatic = 0.0;
     double momentum = 0.0; // Combined adiabatic and rigidity-diffusion diagonal rate.
     double nuclear_loss = 0.0;
+    double pp_loss = 0.0; // Maximum scheduled collision optical depth (discrete) or unreconstructed drift number (continuous).
 };
 
 CFLNumbers calculate_cfl_numbers(const ModelParameters &p, const SpatialGrid &grid, const RgGrid &Rg,

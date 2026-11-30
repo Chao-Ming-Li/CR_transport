@@ -199,6 +199,8 @@ diagnostics. Spatial diffusion, injection and nuclear reactions use the
 base step. `advection_interval` and `momentum_interval` specify how many
 base steps to accumulate before advancing each operator. The last update
 uses the remaining duration. Both intervals default to one if omitted.
+`pp_interval` schedules the pp collision operator the same way and
+defaults to `momentum_interval`.
 The explicit advection CFL check uses the scheduled advection step.
 
 
@@ -245,3 +247,41 @@ All source models use the same rigidity power law and isotope weights.
 
 See [DRAGON2 I, Appendix C](https://arxiv.org/abs/1607.07886) and
 [the DRAGON2 source implementation](https://github.com/cosmicrays/DRAGON2-Beta_version/blob/master/sources.cc).
+
+### Inelastic proton–hydrogen collisions
+
+Set `pp_loss_model` to `off` (default), `continuous`, or `discrete`.
+Both active models require a proton species and run on the same
+`pp_interval` schedule, including any final partial interval.
+
+The continuous model uses kinetic energy loss
+`dT/dt = -0.5 * n_H * beta * c * sigma_inel(T) * T` with the inelastic
+cross section from [Kafexhiu et al. (2014), Eq. (1)](https://arxiv.org/abs/1406.7369).
+It uses a conservative backward-Euler flux on rigidity faces with a local power-law
+reconstruction normalized to each cell average. The log-log slopes are
+limited and frozen from the start of each step,
+with outflow at the lower edge and zero inflow at the upper edge.
+No tabulated kernel is needed.
+
+For the discrete model, set `pp_kernel_file = pp_pythia8318.csv`.
+Existing configurations specifying only the table still select the
+discrete model. Relative table paths are resolved
+from the configuration file directory. The bundled Pythia 8.318 table
+requires exactly 50 logarithmic bins with faces spanning 10 GV–1 PV.
+Its rows contain the bin-integrated inclusive proton and neutron yields
+per accepted inelastic event, and the mixed inelastic cross section in mb.
+Only the in-grid outgoing yields are included. The neutron momentum is
+assigned to its daughter proton as a local, prompt-decay approximation.
+
+For discrete collisions, backward Euler removes incident protons at
+`n_H * beta * c * sigma_inel` and deposits inclusive proton-plus-neutron
+yields in the daughter bins. Same-bin deposition offsets part of the
+removal. The table is lower in outgoing rigidity than incoming rigidity
+apart from the same-bin diagonal, allowing a direct high-to-low solve.
+The incoming-to-outgoing bin-width ratio converts between integrated
+bin populations and the solver's differential density. Yields below
+10 GV leave the grid. The hydrogen-only rate uses the local gas
+density without the nuclear network's helium enhancement factor.
+
+The `pp_loss_scheduled` diagnostic reports the maximum unreconstructed outgoing drift
+number in continuous mode, or maximum collision optical depth in discrete mode.

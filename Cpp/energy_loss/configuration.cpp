@@ -48,6 +48,7 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         if (key == "steps") number >> p.steps; 
         else if (key == "advection_interval") number >> p.advection_interval;
         else if (key == "momentum_interval") number >> p.momentum_interval;
+        else if (key == "pp_interval") number >> p.pp_interval;
         else if (key == "nR") number >> p.nR;
         else if (key == "nz") number >> p.nz;
         else if (key == "R_growth") number >> p.R_growth;
@@ -78,6 +79,14 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
             if (value != "true" && value != "false")
                 throw std::runtime_error("Expected true or false for " + key);
             (key == "CGM" ? p.cgm : p.local_bubble) = value == "true";
+            continue;
+        }
+        else if (key == "pp_loss_model") {
+            p.pp_loss_model = value;
+            continue;
+        }
+        else if (key == "pp_kernel_file") {
+            p.pp_kernel_file = value;
             continue;
         }
         else if (key == "nH_cm3") number >> p.nH_cm3;
@@ -137,13 +146,20 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         throw std::runtime_error("Specify total_time_yr or both steps and dt_yr");
     if (p.source_profile == "gaussian" && !seen.contains("source_width_kpc"))
         throw std::runtime_error("Missing configuration key: source_width_kpc");
+    if (!seen.count("pp_interval")) p.pp_interval = p.momentum_interval;
+    if (!seen.count("pp_loss_model") && !p.pp_kernel_file.empty())
+        p.pp_loss_model = "discrete"; // Preserve table-only configurations.
     validate_model_parameters(p);
     return p;
 }
 
 void validate_model_parameters(const ModelParameters &p) {
+    if (p.pp_loss_model != "off" && p.pp_loss_model != "continuous" && p.pp_loss_model != "discrete")
+        throw std::runtime_error("pp_loss_model must be off, continuous or discrete");
+    if (p.pp_loss_model == "discrete" && p.pp_kernel_file.empty())
+        throw std::runtime_error("pp_loss_model = discrete requires pp_kernel_file");
     // Setup-only checks: prevent invalid grids and singular diffusion coefficients.
-    if (p.advection_interval < 1 || p.momentum_interval < 1)
+    if (p.advection_interval < 1 || p.momentum_interval < 1 || p.pp_interval < 1)
         throw std::runtime_error("Operator intervals must be positive");
     if (p.steps < 0 || p.nRg < 1 || p.nRg == std::numeric_limits<int>::max())
         throw std::runtime_error("Require steps >= 0 and 1 <= nRg < INT_MAX");
@@ -203,6 +219,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
         output << "total_time_yr = " << *p.total_time_yr << '\n';
     output << "advection_interval = " << p.advection_interval << '\n';
     output << "momentum_interval = " << p.momentum_interval << '\n';
+    output << "pp_interval = " << p.pp_interval << '\n';
     output << "steps = " << p.steps << '\n';
     output << "nR = " << p.nR << '\n';
     output << "nz = " << p.nz << '\n';
@@ -220,6 +237,9 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "gas_profile = " << p.gas_profile << '\n';
     output << "CGM = " << std::boolalpha << p.cgm << '\n';
     output << "local_bubble = " << p.local_bubble << '\n';
+    output << "pp_loss_model = " << p.pp_loss_model << '\n';
+    if (!p.pp_kernel_file.empty())
+        output << "pp_kernel_file = " << p.pp_kernel_file << '\n';
     output << "nH_cm3 = " << p.nH_cm3 << '\n';
     output << "helium_enhancement = " << p.helium_enhancement << '\n';
     output << "source_rate = " << p.source_rate << '\n';
@@ -259,7 +279,9 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "\nspatial_boundaries=reflecting lower, zero outer ghost density"
                << "\nrigidity_boundaries=adiabatic outflow, zero diffusive flux"
                << "\nnuclear_method=backward Euler, straight-ahead, constant cross sections"
-               << "\nproton_reactions=not modeled\nradioactive_decay=Be10 to B10 (when selected)\n";
+               << "\npp_loss_model=" << p.pp_loss_model
+               << "\nproton_pp_kernel=" << (p.pp_loss_model == "discrete" ? p.pp_kernel_file : "disabled")
+               << "\nradioactive_decay=Be10 to B10 (when selected)\n";
     for (std::size_t s = 0; s < isotopes.size(); ++s) {
         parameters << "source_weight_" << cross_section::nuclide(isotopes[s]).name << '=' << p.source_weights[s] << '\n';
     }
@@ -269,6 +291,8 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "momentum_interval=" << p.momentum_interval << '\n'
                << "advection_step_yr=" << p.dt_yr * std::min(p.steps, p.advection_interval) << '\n'
                << "momentum_step_yr=" << p.dt_yr * std::min(p.steps, p.momentum_interval) << '\n'
+               << "pp_interval=" << p.pp_interval << '\n'
+               << "pp_step_yr=" << p.dt_yr * std::min(p.steps, p.pp_interval) << '\n'
                << "cfl_advection_scheduled=" << cfl.advection * std::min(p.steps, p.advection_interval) << '\n'
                << "cfl_advection_limit=" << cfl.advection_limit << '\n'
                << "cfl_spatial_diffusion_R=" << cfl.spatial_diffusion_R << '\n'
@@ -278,6 +302,7 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "cfl_adiabatic=" << cfl.adiabatic << '\n'
                << "cfl_momentum_combined=" << cfl.momentum << '\n'
                << "nuclear_loss_dt=" << cfl.nuclear_loss << '\n'
+               << "pp_loss_scheduled=" << cfl.pp_loss << '\n'
                << "cn_nonnegative_rhs_sufficient_limit=2 per ADI axis or combined momentum operator\n"
                << "implicit_indicators=reported without timestep rejection\n"
                << "source_timestep_constraint=none for prescribed additive injection\n";
