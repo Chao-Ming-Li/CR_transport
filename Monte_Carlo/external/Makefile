@@ -19,3 +19,6 @@ pp_powerlaw_spectrum: pp_powerlaw_spectrum.cpp
 
 run: pp_fixed_target
 	./pp_fixed_target
+
+pp_rigidity_scan: pp_rigidity_scan.cpp ../../Cpp/energy_loss/field.cpp ../../Cpp/energy_loss/field.hpp
+	$(CXX) $(filter %.cpp,$^) $(PYTHIA_FLAGS) -std=c++20 -o $@

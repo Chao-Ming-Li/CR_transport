@@ -20,7 +20,7 @@ double gaussian_vertical(double z, double half_height) {
 
 void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
                           double source_R, double source_z, double source_width,
-                          double source_index, const std::string &profile) {
+                          double source_index, const std::string &profile, double source_cutoff_GV) {
     Field2D spatial(grid);
     constexpr double solar_radius = 8.5;
     constexpr double disk_cutoff = 15.0;
@@ -61,7 +61,10 @@ void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg,
     }
 
     for (int k = 0; k < q.nrigidity(); ++k) {
-        const double spectrum = std::pow(Rg.center(k), -source_index);
+        const double rigidity = Rg.center(k);
+        double spectrum = std::pow(rigidity, -source_index);
+        if (source_cutoff_GV > 0.0)
+            spectrum *= std::exp(-rigidity / source_cutoff_GV);
         for (int i = 0; i < grid.nR(); ++i)
             for (int j = 0; j < grid.nz(); ++j)
                 q(k, i, j) = spatial(i, j) * spectrum;

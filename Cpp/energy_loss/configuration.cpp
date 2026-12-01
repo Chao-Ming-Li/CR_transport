@@ -103,6 +103,7 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "source_z_kpc") number >> p.source_z_kpc;
         else if (key == "source_width_kpc") number >> p.source_width_kpc;
         else if (key == "source_index") number >> p.source_index;
+        else if (key == "source_cutoff_GV") number >> p.source_cutoff_GV;
         else if (key == "mode") {
             p.mode = value;
             continue;
@@ -199,6 +200,8 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!std::isfinite(p.source_z_kpc)) throw std::runtime_error("Nonfinite parameter: source_z_kpc");
     if (!std::isfinite(p.source_width_kpc)) throw std::runtime_error("Nonfinite parameter: source_width_kpc");
     if (!std::isfinite(p.source_index)) throw std::runtime_error("Nonfinite parameter: source_index");
+    if (!std::isfinite(p.source_cutoff_GV) || p.source_cutoff_GV < 0.0)
+        throw std::runtime_error("Require finite source_cutoff_GV >= 0");
     if (p.dt_yr < 0.0 || p.R_max_kpc <= 0.0 || p.z_max_kpc <= 0.0 ||
         p.Rg_min_GV <= 0.0 || p.Rg_max_GV <= p.Rg_min_GV)
         throw std::runtime_error("Invalid timestep or grid bounds");
@@ -252,6 +255,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "source_z_kpc = " << p.source_z_kpc << '\n';
     output << "source_width_kpc = " << p.source_width_kpc << '\n';
     output << "source_index = " << p.source_index << '\n';
+    output << "source_cutoff_GV = " << p.source_cutoff_GV << '\n';
     output << "source_weights = ";
     for (std::size_t s = 0; s < p.source_weights.size(); ++s) {
         if (s > 0) output << ',';

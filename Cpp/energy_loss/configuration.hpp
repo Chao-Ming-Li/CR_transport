@@ -47,6 +47,7 @@ struct ModelParameters {
     double source_z_kpc;
     double source_width_kpc;
     double source_index;
+    double source_cutoff_GV = 0.0; // Zero disables the exponential cutoff.
     std::string source_profile = "gaussian";
     std::vector<double> source_weights;
 };

@@ -48,7 +48,7 @@ int run_model(int argc, char **argv) {
     std::vector<Field3D> density(count, Field3D(grid, Rg));
     Field3D source_profile(grid, Rg);
     initialize_CR_source(source_profile, grid, Rg, settings.source_R_kpc, settings.source_z_kpc, settings.source_width_kpc, settings.source_index,
-                         settings.source_profile);
+                         settings.source_profile, settings.source_cutoff_GV);
     // Store the nonzero injection terms using the shared Field3D storage layout.
     struct SourceCell {
         std::size_t index;

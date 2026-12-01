@@ -263,12 +263,13 @@ limited and frozen from the start of each step,
 with outflow at the lower edge and zero inflow at the upper edge.
 No tabulated kernel is needed.
 
-For the discrete model, set `pp_kernel_file = pp_pythia8318.csv`.
+For the discrete model on the default 60-bin, 10 GV–10 PV grid, set
+`pp_loss_model = discrete` and `pp_kernel_file = pp_pythia8318_10PV.csv`.
 Existing configurations specifying only the table still select the
 discrete model. Relative table paths are resolved
-from the configuration file directory. The bundled Pythia 8.318 table
-requires exactly 50 logarithmic bins with faces spanning 10 GV–1 PV.
-Its rows contain the bin-integrated inclusive proton and neutron yields
+from the configuration file directory. The original `pp_pythia8318.csv`
+table matches 50 logarithmic bins spanning 10 GV–1 PV.
+Both Pythia 8.318 tables contain the bin-integrated inclusive proton and neutron yields
 per accepted inelastic event, and the mixed inelastic cross section in mb.
 Only the in-grid outgoing yields are included. The neutron momentum is
 assigned to its daughter proton as a local, prompt-decay approximation.

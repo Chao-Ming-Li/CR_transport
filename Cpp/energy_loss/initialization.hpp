@@ -3,7 +3,7 @@
 #include "field.hpp"
 #include <string>
 
-void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index, const std::string &profile = "gaussian");
+void initialize_CR_source(Field3D &q, const SpatialGrid &grid, const RgGrid &Rg, double source_R, double source_z, double source_width, double source_index, const std::string &profile = "gaussian", double source_cutoff_GV = 0.0);
 // vR must be RadialFace and vZ must be VerticalFace.
 void initialize_wind_velocity(Field2D &vR, Field2D &vZ, const SpatialGrid &grid,
                               double wind_km_per_s, const std::string &profile,
