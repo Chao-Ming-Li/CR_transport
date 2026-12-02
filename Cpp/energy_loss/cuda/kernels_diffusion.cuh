@@ -1,5 +1,5 @@
 #pragma once
-// CN-ADI spatial diffusion on the device (CUDA_PORT.md step 4).
+// CN-ADI spatial diffusion on the device (CUDA_PORT.md step 4; codex tables, CUDA_PORT_CODEX.md C4).
 // Reproduces cr_diffusion::Solver::advance(Field3D &) for every species at once,
 // from the solver's exported Thomas factors (Solver::Tables):
 //   1. R sweep, one thread per line (s, k, j):
@@ -32,19 +32,31 @@ namespace cr_cuda {
         void prepare(StateView state);
 
         // False when the CPU solver would return without touching the density
-        // (half_dt == 0, or uniform D == 0). apply() is then a no-op, ghosts included.
-        bool active() const noexcept { return active_; }
+        // (Tables::active: half_dt == 0, or uniform D == 0). apply() is then a no-op, ghosts included.
+        bool active() const noexcept { return view_.active; }
+
+        // Lines per block of the tiled z sweep: 0 = automatic (diffusion_tile_lines),
+        // 8, 16 or 32 to force a size, -1 = untiled sweep. Every choice is bitwise identical;
+        // forcing exists for tests and benchmarks.
+        void set_tile_lines(int lines);
 
     private:
         DeviceDiffusionTables tables_;
         DiffusionView view_;
-        bool active_;
+        int tile_lines_ = 0;
         DeviceBuffer<double> scratch_;
     };
+
+    // Automatic tile size for rows of nz cells: the largest of 32, 16, 8 lines whose
+    // tile fits in 48 KB of shared memory (no opt-in), or -1 (untiled) when none does.
+    int diffusion_tile_lines(int nz);
 
     // Low-level launches. scratch has the layout of state (at least
     // species * species_stride elements); only its physical cells are used.
     void launch_diffusion_radial(StateView state, double *scratch, DiffusionView t, cudaStream_t stream = nullptr);
-    void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream = nullptr);
+    // tile_lines as in DeviceDiffusion::set_tile_lines. A forced tile above 48 KB opts in
+    // to more shared memory (throws if the device allows less).
+    void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream = nullptr,
+                                   int tile_lines = 0);
 
 } // namespace cr_cuda

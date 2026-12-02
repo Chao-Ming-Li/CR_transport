@@ -3,11 +3,13 @@
 // (CUDA_PORT.md steps 2-9) is the template for the sections still to come.
 // Step 2 (kept): device query, error handling, DeviceBuffer and DeviceState
 // round trips, FP64 bit-exactness. Table uploads: test_cuda_tables.cu (C2).
-// C3: sparse source injection.
+// C3: sparse source injection. C4: CN-ADI diffusion (codex grids, z tile sizes).
 #include "cuda/cuda_check.cuh"
 #include "cuda/device_state.cuh"
+#include "cuda/kernels_diffusion.cuh"
 #include "cuda/kernels_source.cuh"
 
+#include "cross_section.hpp"
 #include "initialization.hpp"
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -272,6 +275,170 @@ namespace {
         check(shape, "source rejects a state of a different shape");
     }
 
+    // The grid of codex main.cpp for model.cfg (domain_boundary = snap, spatial_refinement = 0):
+    // R to 100 kpc from 50 pc cells growing by 3%; z to 100 kpc from 20 pc cells growing by 3%,
+    // capped at 1 kpc. 140 x 200 cells; 60 rigidity bins from 10 GV to 10 PV.
+    SpatialGrid codex_grid() {
+        return SpatialGrid(AxisGrid::geometric_snapped(0.0, 100.0, 0.050, std::numeric_limits<double>::infinity(), 1.03),
+                           AxisGrid::geometric_snapped(0.0, 100.0, 0.020, 1.0, 1.03));
+    }
+    RgGrid codex_Rg() { return RgGrid::logarithmic(61, 1e1, 1e7); }
+    // model.cfg: D0 = 3.017e28 cm^2/s at 1 GV, delta = 1/3, vA = 30 km/s.
+    cr_diffusion::DiffusionModel codex_diffusion_model() {
+        const double D0 = 3.0171515377970484e28 * physical_constants::seconds_per_year /
+                          (physical_constants::cm_per_kpc * physical_constants::cm_per_kpc);
+        return cr_diffusion::DiffusionModel(D0, 1.0 / 3.0, 30.0);
+    }
+
+    // Smooth positive densities with unrelated values in the ghosts, which every
+    // operator must ignore and overwrite exactly as the CPU does.
+    std::vector<Field3D> smooth_initial(const SpatialGrid &grid, const RgGrid &Rg, int species) {
+        std::vector<Field3D> q(species, Field3D(grid, Rg));
+        for (int s = 0; s < species; ++s)
+            for (int k = 0; k < Rg.size(); ++k)
+                for (int i = -Field3D::NG; i < grid.nR() + Field3D::NG; ++i)
+                    for (int j = -Field3D::NG; j < grid.nz() + Field3D::NG; ++j) {
+                        const bool physical = i >= 0 && i < grid.nR() && j >= 0 && j < grid.nz();
+                        q[s](k, i, j) = physical
+                            ? (s + 1) * std::pow(1.0 + k, -2.7) *
+                                  std::exp(-0.02 * (i - 0.3 * grid.nR()) * (i - 0.3 * grid.nR()) - 0.05 * j * j / (1.0 + 0.01 * grid.nz())) *
+                                  (1.0 + 0.2 * std::sin(1.7 * i + 0.9 * j + s))
+                            : -1e30 * (1 + s + k); // garbage ghosts
+                    }
+        return q;
+    }
+
+    // Runs cpu_all_step / gpu_step side by side from the same initial state and checks
+    // the full fields after 1 and `steps` steps: bitwise (ghosts included) unless
+    // tolerance > 0, then physical cells to that relative tolerance and ghosts bitwise.
+    // Returns the number of physical cells that differ bitwise at the end.
+    template <class CpuStep, class GpuStep>
+    std::size_t compare_network_steps(std::vector<Field3D> cpu, CpuStep cpu_all_step, GpuStep gpu_step, int steps,
+                                      const std::string &what, double tolerance = 0.0, bool print = true) {
+        const int species = static_cast<int>(cpu.size());
+        std::vector<Field3D> gpu = cpu;
+        DeviceState state(species, cpu.front());
+        state.upload(gpu);
+        std::size_t bits = 0;
+        for (int target : {1, steps}) {
+            for (int n = target == 1 ? 0 : 1; n < target; ++n) {
+                cpu_all_step(cpu);
+                gpu_step(state.view());
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            state.download(gpu);
+            double worst = 0.0;
+            bits = 0;
+            for (int s = 0; s < species; ++s) {
+                const Comparison c = compare(gpu[s], cpu[s]);
+                check(c.ghosts_equal, "ghosts match CPU bitwise, " + what);
+                worst = std::max(worst, c.relative);
+                bits += c.bit_differences;
+            }
+            check(tolerance > 0.0 ? worst <= tolerance : bits == 0, "matches CPU, " + what);
+            if (print)
+                std::printf("  %-52s %2d species, %3d step%s: max rel diff %.2e, %zu cells differ bitwise\n",
+                            what.c_str(), species, target, target == 1 ? " " : "s", worst, bits);
+        }
+        return bits;
+    }
+
+    // cpu_step advances one species (operators that act on each species separately).
+    template <class CpuStep, class GpuStep>
+    std::size_t compare_steps(const std::vector<Field3D> &cpu, CpuStep cpu_step, GpuStep gpu_step, int steps,
+                              const std::string &what, double tolerance = 0.0, bool print = true) {
+        return compare_network_steps(
+            cpu, [&](std::vector<Field3D> &q) { for (Field3D &f : q) cpu_step(f); }, gpu_step, steps, what, tolerance, print);
+    }
+
+    // C4: diffusion, GPU vs cr_diffusion::Solver::advance(Field3D&) per species.
+    void test_diffusion(const SpatialGrid &grid, const RgGrid &Rg, int species, cr_diffusion::Solver &cpu,
+                        int steps, int tile_lines, const std::string &label) {
+        DeviceDiffusion gpu(cpu.tables());
+        gpu.set_tile_lines(tile_lines);
+        compare_steps(smooth_initial(grid, Rg, species), [&](Field3D &q) { cpu.advance(q); },
+                      [&](StateView v) { gpu.apply(v); }, steps, "diffusion " + label);
+    }
+
+    // Device milliseconds per apply() for one tile choice (events around `repeats` launches).
+    double time_diffusion(DeviceDiffusion &d, DeviceState &state, int repeats) {
+        d.apply(state.view()); // warm-up, allocates scratch
+        cudaEvent_t start, stop;
+        CUDA_CHECK(cudaEventCreate(&start));
+        CUDA_CHECK(cudaEventCreate(&stop));
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int n = 0; n < repeats; ++n) d.apply(state.view());
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        CUDA_CHECK(cudaEventDestroy(start));
+        CUDA_CHECK(cudaEventDestroy(stop));
+        return ms / repeats;
+    }
+
+    void test_diffusion_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        const cr_diffusion::DiffusionModel small_model(0.02, 0.33, 3e3);
+        {
+            // Rigidity-dependent D on the geometric test grid; strong diffusion (dt D / dx^2 >> 1).
+            cr_diffusion::Solver rigidity(small, small_Rg, small_model, 0.01), uniform(small, 0.05, 0.01);
+            test_diffusion(small, small_Rg, 3, rigidity, 20, 0, "test grid, D(Rg)");
+            test_diffusion(small, small_Rg, 2, uniform, 20, 0, "test grid, uniform D");
+            for (int lines : {32, 16, 8, -1})
+                test_diffusion(small, small_Rg, 1, rigidity, 5, lines, "test grid, D(Rg), tile " + std::to_string(lines));
+        }
+        // Uniform D = 0: the CPU returns without touching the density, ghosts included.
+        {
+            DeviceDiffusion zero(cr_diffusion::Solver(small, 0.0, 0.01).tables());
+            check(!zero.active(), "diffusion with D = 0 is inactive");
+            std::vector<Field3D> q = smooth_initial(small, small_Rg, 2), back = q;
+            DeviceState state(2, q.front());
+            state.upload(q);
+            zero.apply(state.view());
+            state.download(back);
+            for (int s = 0; s < 2; ++s) check(bitwise_equal(q[s], back[s]), "diffusion with D = 0 leaves the state untouched");
+        }
+        // A rigidity-dependent solver rejects a state with a different bin count; bad tile sizes are refused.
+        {
+            DeviceDiffusion d(cr_diffusion::Solver(small, small_Rg, small_model, 0.01).tables());
+            DeviceState other(1, Field3D(small, RgGrid::logarithmic(small_Rg.size() + 2, 1.0, 1e3)));
+            bool thrown = false;
+            try { d.apply(other.view()); } catch (const std::invalid_argument &) { thrown = true; }
+            check(thrown, "diffusion rejects a state with a different rigidity count");
+            thrown = false;
+            try { d.set_tile_lines(12); } catch (const std::invalid_argument &) { thrown = true; }
+            check(thrown, "diffusion rejects an unsupported tile size");
+        }
+        check(diffusion_tile_lines(100) == 32 && diffusion_tile_lines(200) == 16 && diffusion_tile_lines(400) == 8 &&
+              diffusion_tile_lines(1000) == -1, "automatic diffusion tile sizes");
+
+        // The codex grid of model.cfg (nz = 200: 16-line tiles), at the model.cfg dt and a 60x larger one.
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        check(grid.nR() == 140 && grid.nz() == 200 && Rg.size() == 60, "codex grid size");
+        check(diffusion_tile_lines(grid.nz()) == 16, "codex grid uses 16-line tiles");
+        const auto model = codex_diffusion_model();
+        cr_diffusion::Solver base(grid, Rg, model, 160.0), large(grid, Rg, model, 1e4);
+        test_diffusion(grid, Rg, 10, base, 20, 0, "codex grid, dt 160 yr, network");
+        test_diffusion(grid, Rg, 1, large, 20, 0, "codex grid, dt 1e4 yr, proton");
+        for (int lines : {32, 8, -1})
+            test_diffusion(grid, Rg, 1, base, 5, lines, "codex grid, dt 160 yr, tile " + std::to_string(lines));
+
+        // Timing of each tile choice on the codex grid (all bitwise identical, checked above).
+        for (int species : {1, 10}) {
+            DeviceState state(species, Field3D(grid, Rg));
+            state.upload(smooth_initial(grid, Rg, species));
+            DeviceDiffusion d(base.tables());
+            std::printf("  diffusion codex grid, %2d species, ms/step:", species);
+            for (int lines : {0, 32, 16, 8, -1}) {
+                d.set_tile_lines(lines);
+                std::printf("  %s %.3f", lines == 0 ? "auto(16)" : lines == -1 ? "untiled" : ("tile " + std::to_string(lines)).c_str(),
+                            time_diffusion(d, state, 20));
+            }
+            std::printf("\n");
+        }
+    }
+
 } // namespace
 
 int main() {
@@ -284,20 +451,23 @@ int main() {
         const SpatialGrid small(AxisGrid::geometric(9, 0.0, 3.0, 1.1), AxisGrid::geometric(12, 0.0, 2.0, 1.12));
         const RgGrid small_Rg = RgGrid::logarithmic(10, 1.0, 1e3);
         // codex default size: 140 x 200 geometric cells, 60 rigidity bins.
-        const SpatialGrid codex(AxisGrid::geometric(140, 0.0, 30.0, 1.01), AxisGrid::geometric(200, 0.0, 10.0, 1.015));
-        const RgGrid codex_Rg = RgGrid::logarithmic(61, 1.0, 1e6);
+        const SpatialGrid codex = codex_grid();
+        const RgGrid codex_bins = codex_Rg();
         test_state(small, small_Rg, 3, "test grid");
-        test_state(codex, codex_Rg, 10, "codex grid");
+        test_state(codex, codex_bins, 10, "codex grid");
         CUDA_CHECK(cudaDeviceSynchronize());
         std::puts("CUDA step 2: device buffers and state layout passed (tables: test_cuda_tables).");
 
         const std::vector<double> network = {1.0, 0.5, 0.25, 0.1, 0.05, 0.0, 1e-3, 2e-2, 0.7, 3.0};
         test_source(small, small_Rg, {1.0, 0.3, 1e-4}, "thin_disk", 2.0, 0.5, 0.0, "test grid");
         test_source(small, small_Rg, {1.0, 0.3, 1e-4}, "gaussian", 1.5, 0.0, 0.0, "test grid");
-        test_source(codex, codex_Rg, network, "snr", 8.5, 0.0, 1e5, "codex grid");
-        test_source(codex, codex_Rg, {1.0}, "pulsar", 8.5, 0.0, 0.0, "codex grid");
-        test_source(codex, codex_Rg, network, "thin_disk", 10.0, 0.2, 0.0, "codex grid");
+        test_source(codex, codex_bins, network, "snr", 8.5, 0.0, 1e5, "codex grid");
+        test_source(codex, codex_bins, {1.0}, "pulsar", 8.5, 0.0, 0.0, "codex grid");
+        test_source(codex, codex_bins, network, "thin_disk", 10.0, 0.010, 3e6, "codex grid");
         std::puts("CUDA step C3: sparse source injection passed.");
+
+        test_diffusion_all(small, small_Rg);
+        std::puts("CUDA step C4: diffusion (codex grid, every z tile size) bitwise equal to the CPU.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

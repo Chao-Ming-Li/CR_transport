@@ -1,4 +1,4 @@
-// CN-ADI diffusion kernels (CUDA_PORT.md step 4). See kernels_diffusion.cuh.
+// CN-ADI diffusion kernels (CUDA_PORT.md step 4, CUDA_PORT_CODEX.md C4). See kernels_diffusion.cuh.
 #include "kernels_diffusion.cuh"
 #include "kernels_boundary.cuh"
 
@@ -150,9 +150,28 @@ namespace cr_cuda {
             }
         }
 
-        constexpr int TILE_LINES = 32;     // lines per block of the tiled vertical sweep
-        constexpr int TILE_THREADS = 256;  // threads per block (phase 2 uses the first TILE_LINES)
+        constexpr int TILE_THREADS = 256;  // threads per block (phase 2 uses the first L)
         constexpr std::size_t TILE_SHARED_LIMIT = 48 * 1024; // no opt-in needed below this
+
+        int tile_pitch(int nz) { return (nz + 2 * DeviceState::NG) | 1; } // odd: no bank conflicts in phase 2
+        std::size_t tile_bytes(int lines, int nz) { return static_cast<std::size_t>(lines) * tile_pitch(nz) * sizeof(double); }
+
+        template <int L>
+        void launch_tiled(StateView state, const double *scratch, const DiffusionView &t, std::size_t lines, cudaStream_t stream) {
+            const int pitch = tile_pitch(state.nz);
+            const std::size_t shared = tile_bytes(L, state.nz);
+            if (shared > TILE_SHARED_LIMIT) {
+                int device = 0, optin = 0;
+                CUDA_CHECK(cudaGetDevice(&device));
+                CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+                if (shared > static_cast<std::size_t>(optin))
+                    throw std::invalid_argument("Diffusion z tile exceeds the device's shared memory per block");
+                CUDA_CHECK(cudaFuncSetAttribute(vertical_sweep_tiled<L>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                static_cast<int>(shared)));
+            }
+            const unsigned blocks = static_cast<unsigned>((lines + L - 1) / L);
+            vertical_sweep_tiled<L><<<blocks, TILE_THREADS, shared, stream>>>(state, scratch, t, lines, pitch);
+        }
 
         unsigned blocks_for(std::size_t n) { return static_cast<unsigned>((n + THREADS - 1) / THREADS); }
 
@@ -165,42 +184,48 @@ namespace cr_cuda {
         CUDA_CHECK_KERNEL();
     }
 
-    void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream) {
+    int diffusion_tile_lines(int nz) {
+        for (int lines : {32, 16, 8})
+            if (tile_bytes(lines, nz) <= TILE_SHARED_LIMIT) return lines;
+        return -1;
+    }
+
+    void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream, int tile_lines) {
         const std::size_t lines = static_cast<std::size_t>(state.species) * state.nrigidity * state.nR;
         if (lines == 0) return;
-        const int pitch = (state.nz + 2 * DeviceState::NG) | 1; // odd number of doubles: no bank conflicts in phase 2
-        const std::size_t shared = static_cast<std::size_t>(TILE_LINES) * pitch * sizeof(double);
-        if (shared <= TILE_SHARED_LIMIT) {
-            const unsigned blocks = static_cast<unsigned>((lines + TILE_LINES - 1) / TILE_LINES);
-            vertical_sweep_tiled<TILE_LINES><<<blocks, TILE_THREADS, shared, stream>>>(state, scratch, t, lines, pitch);
-        } else {
-            // Very long rows (nz > ~180): the untiled sweep, one thread per line in global memory.
-            vertical_sweep<<<blocks_for(lines), THREADS, 0, stream>>>(state, scratch, t, lines);
+        switch (tile_lines == 0 ? diffusion_tile_lines(state.nz) : tile_lines) {
+            case 32: launch_tiled<32>(state, scratch, t, lines, stream); break;
+            case 16: launch_tiled<16>(state, scratch, t, lines, stream); break;
+            case 8: launch_tiled<8>(state, scratch, t, lines, stream); break;
+            case -1:
+                // Very long rows (nz > ~760): the untiled sweep, one thread per line in global memory.
+                vertical_sweep<<<blocks_for(lines), THREADS, 0, stream>>>(state, scratch, t, lines);
+                break;
+            default: throw std::invalid_argument("Diffusion tile lines must be 0, -1, 8, 16 or 32");
         }
         CUDA_CHECK_KERNEL();
     }
 
-    DeviceDiffusion::DeviceDiffusion(const cr_diffusion::Solver::Tables &t)
-        : tables_(t), view_(tables_.view()), active_(false) {
-        // Solver::advance(Field3D&) returns early when half_dt == 0, or when D == 0 for a
-        // uniform solver; then every upper coefficient is zero (D > 0 makes them positive).
-        const bool any_coefficient = std::any_of(t.radial_upper.begin(), t.radial_upper.end(), [](double x) { return x != 0.0; }) ||
-                                     std::any_of(t.vertical_upper.begin(), t.vertical_upper.end(), [](double x) { return x != 0.0; });
-        active_ = t.half_dt != 0.0 && (!t.uniform || any_coefficient);
+    DeviceDiffusion::DeviceDiffusion(const cr_diffusion::Solver::Tables &t) : tables_(t), view_(tables_.view()) {}
+
+    void DeviceDiffusion::set_tile_lines(int lines) {
+        if (lines != 0 && lines != -1 && lines != 8 && lines != 16 && lines != 32)
+            throw std::invalid_argument("Diffusion tile lines must be 0, -1, 8, 16 or 32");
+        tile_lines_ = lines;
     }
 
     void DeviceDiffusion::prepare(StateView state) {
-        if (active_)
+        if (view_.active)
             scratch_.allocate(std::max(scratch_.size(), static_cast<std::size_t>(state.species) * state.species_stride));
     }
 
     void DeviceDiffusion::apply(StateView state, cudaStream_t stream) {
         if (state.nR != view_.nR || state.nz != view_.nz || (!view_.uniform && state.nrigidity != view_.nrigidity))
             throw std::invalid_argument("Diffusion density must match construction grids");
-        if (!active_) return;
+        if (!view_.active) return;
         prepare(state);
         launch_diffusion_radial(state, scratch_.data(), view_, stream);
-        launch_diffusion_vertical(state, scratch_.data(), view_, stream);
+        launch_diffusion_vertical(state, scratch_.data(), view_, stream, tile_lines_);
         launch_radial_ghosts(state, stream);
     }
 

@@ -24,8 +24,8 @@ CUDA_ARCH ?= 80 86
 NVCCFLAGS ?= -O3 -std=c++20 $(foreach a,$(CUDA_ARCH),-gencode arch=compute_$(a),code=sm_$(a)) -Xcompiler -Wall,-Wextra
 CUDA_HEADERS = cuda/cuda_check.cuh cuda/device_state.cuh cuda/device_tables.cuh cuda/kernels_source.cuh cuda/kernels_diffusion.cuh cuda/kernels_boundary.cuh cuda/kernels_advection.cuh cuda/kernels_momentum.cuh cuda/kernels_nuclear.cuh cuda/gpu_evolver.cuh
 CUDA_SOURCES = cuda/kernels_source.cu cuda/kernels_diffusion.cu cuda/kernels_boundary.cu cuda/kernels_advection.cu cuda/kernels_momentum.cu cuda/kernels_nuclear.cu cuda/gpu_evolver.cu
-CUDA_PORTED_HEADERS = cuda/cuda_check.cuh cuda/device_state.cuh cuda/kernels_source.cuh
-CUDA_PORTED_SOURCES = cuda/kernels_source.cu
+CUDA_PORTED_HEADERS = cuda/cuda_check.cuh cuda/device_state.cuh cuda/device_tables.cuh cuda/kernels_source.cuh cuda/kernels_boundary.cuh cuda/kernels_diffusion.cuh
+CUDA_PORTED_SOURCES = cuda/kernels_source.cu cuda/kernels_boundary.cu cuda/kernels_diffusion.cu
 
 .PHONY: all openmp test test-openmp cuda test-cuda clean
 all: cr_solver
