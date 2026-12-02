@@ -76,9 +76,39 @@
 | C6 | 完成（2026-12-02） | 见下方记录 |
 | C7 | 完成（2026-12-02） | 见下方记录 |
 | C8 | 完成（2026-12-02） | 见下方记录 |
-| C9–C12 | 未开始 | |
+| C9 | 完成（2026-12-02） | 见下方记录 |
+| C10–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C9（2026-12-02）。**
+  - `cuda/gpu_evolver.cuh/.cu` 重写：
+    - `Operators` 改为 diffusion 加 advection/advection_tail、momentum/momentum_tail、nuclear、pp/pp_tail 的指针，以及 pp 作用的物种序号 `proton`；空指针表示该算子关闭，与 codex main.cpp 的 `evolve_*` 和 `pp_loss_model` 对应。
+    - 新增 `Schedule{steps, advection_interval, momentum_interval, pp_interval}`。每一步的选择照抄 main.cpp：`(n+1) % interval == 0` 用主求解器，否则最后一步用尾步求解器；pp 没有尾步求解器时最后一步用主求解器。
+    - 尾步的处理：advection 尾步复用主表、只换成尾步求解器的 dt（dt 只是更新式里的一个因子，算术相同）；momentum 和 pp 的尾步各有一份设备表。
+    - 一步的顺序：source → diffusion → advection → momentum → nuclear → pp（质子）。
+    - `run(count)` 从上次停下的地方接着跑，跑过日程末尾会抛异常；新增 `step()`。
+    - graph 按到期的主算子组合（adv | mom<<1 | pp<<2）最多 8 种，第一次用到时捕获；用到尾步的那一步（只有最后一步）直接发射。
+    - `Profile` 新增 `pp` 一项。
+    - 构造时检查：缺尾步求解器、或开了 pp 却没给质子序号，都抛 `invalid_argument`。所有 scratch 在捕获前分配好。
+  - `main_cuda.cpp` 由 codex `main.cpp` 生成，只替换时间循环（以及不再需要的主机稀疏源表）。其余照抄：嵌套网格、`total_time_yr` 自动 dt、CFL 检查、pp 设置（离散核表路径相对配置文件）、`write_grid_faces` 等输出。保留 `CR_CUDA_PROFILE` 和计时输出，profile 输出多了 pp。
+  - Makefile：所有 kernel 都已移植，去掉 `CUDA_PORTED_*`，`test_cuda` 链接完整的 `CUDA_SOURCES`；`cuda` 目标重新包含 `cr_solver_cuda`。
+  - 测试（`test_evolver_all`）：CPU 参考 `cpu_loop` 逐字照抄 codex 主循环（稀疏源表、三个间隔、尾步、物种循环后 nuclear、最后 pp），求解器的构造也照抄 main.cpp。
+    - 每个小网格用例还要求：直接发射、按不均匀的块分三次 `run`、`profile()` 三种跑法和 graph 回放逐位相同，并检查越过日程末尾会抛异常。
+    - 小网格 13 个用例，覆盖：
+      - 网络：间隔全为 1；3/4/5 带尾步；可整除；steps 小于间隔；无风；无风且 vA = 0。
+      - 质子：pp 离散或连续，带尾步、steps 小于 pp 间隔、可整除；无风且 vA = 0。
+      - 质子混在网络里（O16、C12、Proton、B10、Be10）：nuclear 加 pp 离散或连续。
+      - pp 用放大 1e6 倍的气体，使每个 pp 步的损失约 0.1。
+    - 小网格结果：除 pp 连续外全部逐位相等（ghost 也相等）；pp 连续的相对差 ≤ 8.7e-19。另检查缺尾步和缺质子序号会被拒绝。
+    - codex 网格（McMillan + CGM + local bubble，z_constant 风 100 km/s，thin_disk 源，dt = 160 yr）：
+      - 质子，间隔 6/18，50 步：pp 连续相对差 2.9e-19；Pythia 10 PV 表逐位相等。
+      - 网络，间隔 6/9，20 步：逐位相等。CPU 每步 1206 ms，GPU 每步 54 ms。
+  - 端到端：用 `cr_solver_cuda` 重跑 C1 的 5 个 codex_ref 配置。质子三个配置各 1000 步（advection 和 momentum 都有尾步）；网络两个配置各 200 步。
+    - 33 个输出文件中 32 个与 CPU 逐字节相同（.bin、`R_faces/z_faces`、`resolved.cfg`、`settings.txt`）。
+    - pp_continuous 的 Proton.bin 有 3 个格点不同，相对差 5.6e-28。
+    - `CR_CUDA_PROFILE=1` 的结果与 graph 跑法逐字节相同。
+  - A2000 上每步耗时：质子约 1.6 ms，其中 diffusion 1.31 ms；网络约 29 ms，其中 nuclear 13.8 ms、diffusion 12.2 ms、advection 平摊 2.0 ms。
 
 - **C8（2026-12-02）。**
   - 新文件 `cuda/kernels_pp.cuh/.cu`：`DevicePp(Tables)`，`apply(state, species)` 只更新状态里的一个物种（main.cpp 的质子）。

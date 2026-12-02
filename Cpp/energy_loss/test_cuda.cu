@@ -8,7 +8,9 @@
 // C6: momentum (log-rigidity PLM remap, Strang split around CN diffusion).
 // C7: nuclear reactions (Be10 decay, codex operation order).
 // C8: pp losses (discrete bitwise; continuous to 1e-12, log/expm1 on the device).
+// C9: GpuEvolver vs the codex main.cpp loop (intervals, tails, graphs, profile).
 #include "cuda/cuda_check.cuh"
+#include "cuda/gpu_evolver.cuh"
 #include "cuda/device_state.cuh"
 #include "cuda/kernels_advection.cuh"
 #include "cuda/kernels_momentum.cuh"
@@ -22,6 +24,7 @@
 #include "pp_solver.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +33,8 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -929,6 +934,299 @@ namespace {
         }
     }
 
+    // C9: the time loop of codex main.cpp, copied literally (sparse source list, three
+    // intervals, tail solvers, nuclear after all species, pp on the proton), as the reference.
+    struct LoopSetup {
+        const SpatialGrid &grid;
+        const RgGrid &Rg;
+        const Field2D &gas;    // nuclear
+        const Field2D &pp_gas; // pp (main.cpp: the same gas; the small-grid cases scale it so pp losses matter)
+        const cr_diffusion::DiffusionModel &model;
+        const Field2D &vR, &vZ;
+        const Field3D &source_profile;
+        std::vector<cross_section::Isotope> isotopes;
+        std::vector<double> source_weights;
+        double dt, source_rate;
+        int steps, adv_interval, mom_interval, pp_interval;
+        std::string pp_loss_model; // off | continuous | discrete
+        std::filesystem::path pp_kernel_file;
+    };
+
+    // The solvers of codex main.cpp for a setup.
+    struct LoopSolvers {
+        cr_advection::Solver advection, advection_tail;
+        cr_diffusion::Solver diffusion;
+        cr_momentum::Solver momentum, momentum_tail;
+        cr_nuclear::Solver nuclear;
+        std::optional<cr_pp::Solver> pp, pp_tail;
+        int proton = -1;
+
+        explicit LoopSolvers(const LoopSetup &p)
+            : advection(p.grid, p.vR, p.vZ, p.dt * std::min(p.steps, p.adv_interval)),
+              advection_tail(p.grid, p.vR, p.vZ, p.dt * (p.steps % p.adv_interval)),
+              diffusion(p.grid, p.Rg, p.model, p.dt),
+              momentum(p.grid, p.Rg, p.vR, p.vZ, p.model, p.dt * std::min(p.steps, p.mom_interval),
+                       cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow),
+              momentum_tail(p.grid, p.Rg, p.vR, p.vZ, p.model, p.dt * (p.steps % p.mom_interval),
+                            cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow),
+              nuclear(p.grid, p.Rg, p.gas, p.isotopes, p.dt, 1.0) {
+            const auto it = std::find(p.isotopes.begin(), p.isotopes.end(), cross_section::Isotope::Proton);
+            if (p.pp_loss_model == "off") return;
+            if (it == p.isotopes.end()) throw std::runtime_error("pp test needs a proton species");
+            proton = static_cast<int>(it - p.isotopes.begin());
+            const bool discrete = p.pp_loss_model == "discrete";
+            const auto initialize_pp = [&](std::optional<cr_pp::Solver> &solver, double duration) {
+                if (discrete)
+                    solver.emplace(p.Rg, p.pp_gas, duration, p.pp_kernel_file.string());
+                else
+                    solver.emplace(p.Rg, p.pp_gas, duration);
+            };
+            initialize_pp(pp, p.dt * std::min(p.steps, p.pp_interval));
+            if (p.steps > p.pp_interval && p.steps % p.pp_interval != 0)
+                initialize_pp(pp_tail, p.dt * (p.steps % p.pp_interval));
+        }
+    };
+
+    // codex main.cpp, step 5, with evolve_* given.
+    void cpu_loop(const LoopSetup &p, LoopSolvers &solvers, std::vector<Field3D> &density, bool evolve_advection,
+                  bool evolve_momentum, bool evolve_nuclear) {
+        const SpatialGrid &grid = p.grid;
+        const int steps = p.steps, adv_interval = p.adv_interval, mom_interval = p.mom_interval, pp_interval = p.pp_interval;
+        const int count = static_cast<int>(density.size());
+        const double dt = p.dt, source_rate = p.source_rate;
+        const std::vector<double> &source_weights = p.source_weights;
+        const Field3D &source_profile = p.source_profile;
+        auto &advection = solvers.advection, &advection_tail = solvers.advection_tail;
+        auto &diffusion = solvers.diffusion;
+        auto &momentum = solvers.momentum, &momentum_tail = solvers.momentum_tail;
+        auto &nuclear = solvers.nuclear;
+        auto &pp = solvers.pp, &pp_tail = solvers.pp_tail;
+        struct SourceCell {
+            std::size_t index;
+            double profile;
+        };
+        std::vector<SourceCell> source_cells;
+        for (int k = 0; k < source_profile.nrigidity(); ++k) {
+            for (int i = 0; i < grid.nR(); ++i) {
+                for (int j = 0; j < grid.nz(); ++j) {
+                    const double profile = source_profile(k, i, j);
+                    if (profile != 0.0)
+                        source_cells.push_back({static_cast<std::size_t>(&source_profile(k, i, j) - source_profile.data().data()), profile});
+                }
+            }
+        }
+        for (int step = 0; step < steps; ++step) {
+            for (int s = 0; s < count; ++s) {
+                double *values = density[s].data().data();
+                for (const SourceCell &cell : source_cells) {
+                    values[cell.index] += dt * source_rate * source_weights[s] * cell.profile;
+                }
+                diffusion.advance(density[s]);
+                if (evolve_advection && ((step + 1) % adv_interval == 0 || step + 1 == steps)) {
+                    auto &solver = (step + 1) % adv_interval == 0 ? advection : advection_tail;
+                    solver.advance(density[s]);
+                }
+                if (evolve_momentum && ((step + 1) % mom_interval == 0 || step + 1 == steps)) {
+                    auto &solver = (step + 1) % mom_interval == 0 ? momentum : momentum_tail;
+                    solver.advance(density[s]);
+                }
+            }
+            if (evolve_nuclear) {
+                nuclear.advance(density);
+            }
+            if (pp && ((step + 1) % pp_interval == 0 || step + 1 == steps)) {
+                auto &solver = (step + 1) % pp_interval == 0 || !pp_tail ? *pp : *pp_tail;
+                solver.advance(density[solvers.proton]);
+            }
+        }
+    }
+
+    // Runs the CPU loop and GpuEvolver (graph replay) from zero density and compares every
+    // species: bitwise, ghosts included, unless pp is continuous (then within 1e-11; device
+    // log/expm1). With `modes`, also direct launches in uneven chunks and the profiled loop,
+    // which must equal the graph run bitwise. Returns the cells that differ bitwise.
+    std::size_t compare_loop(const LoopSetup &p, bool evolve_advection, bool evolve_momentum, bool evolve_nuclear,
+                             const std::string &what, bool modes = true) {
+        const int count = static_cast<int>(p.isotopes.size());
+        LoopSolvers solvers(p);
+        std::vector<Field3D> cpu(count, Field3D(p.grid, p.Rg));
+        const std::vector<Field3D> zero = cpu;
+        const auto t0 = std::chrono::steady_clock::now();
+        cpu_loop(p, solvers, cpu, evolve_advection, evolve_momentum, evolve_nuclear);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        GpuEvolver::Operators op{solvers.diffusion};
+        if (evolve_advection) {
+            op.advection = &solvers.advection;
+            op.advection_tail = &solvers.advection_tail;
+        }
+        if (evolve_momentum) {
+            op.momentum = &solvers.momentum;
+            op.momentum_tail = &solvers.momentum_tail;
+        }
+        if (evolve_nuclear) op.nuclear = &solvers.nuclear;
+        if (solvers.pp) {
+            op.pp = &*solvers.pp;
+            op.pp_tail = solvers.pp_tail ? &*solvers.pp_tail : nullptr;
+            op.proton = solvers.proton;
+        }
+        const GpuEvolver::Schedule schedule{p.steps, p.adv_interval, p.mom_interval, p.pp_interval};
+        auto make = [&] { return std::make_unique<GpuEvolver>(zero, p.source_profile, p.source_weights, p.dt, p.source_rate, schedule, op); };
+        std::vector<Field3D> gpu = zero;
+        auto graphed = make();
+        const auto t2 = std::chrono::steady_clock::now();
+        graphed->run();
+        const auto t3 = std::chrono::steady_clock::now();
+        graphed->download(gpu);
+        check(graphed->step() == p.steps, "evolver counts its steps, " + what);
+        bool thrown = false;
+        try { graphed->run(1); } catch (const std::out_of_range &) { thrown = true; }
+        check(thrown || p.steps < 0, "evolver refuses to run past the schedule, " + what);
+
+        const bool continuous = p.pp_loss_model == "continuous";
+        const double tolerance = continuous ? 1e-11 : 0.0;
+        double worst = 0.0;
+        std::size_t bits = 0;
+        bool positive = false;
+        for (int s = 0; s < count; ++s) {
+            const Comparison c = compare(gpu[s], cpu[s]);
+            if (!continuous) check(c.ghosts_equal, "evolver ghosts match CPU bitwise, " + what);
+            worst = std::max(worst, c.relative);
+            bits += c.bit_differences;
+            for (double x : cpu[s].data()) positive = positive || x > 0.0;
+        }
+        check(positive, "evolver run produced a nonzero density, " + what);
+        check(continuous ? worst <= tolerance : bits == 0, "evolver matches CPU, " + what);
+
+        if (modes) {
+            std::vector<Field3D> direct = zero, profiled = zero;
+            auto a = make(), c = make();
+            a->use_graphs(false);
+            const int first = p.steps / 3;
+            a->run(first);
+            a->run(p.steps - first - 1 > 0 ? p.steps - first - 1 : 0);
+            a->run();
+            a->download(direct);
+            const GpuEvolver::Profile prof = c->profile();
+            c->download(profiled);
+            check(prof.steps == p.steps, "profiled loop counts its steps, " + what);
+            for (int s = 0; s < count; ++s) {
+                check(bitwise_equal(direct[s], gpu[s]), "direct launches in chunks equal graph replay, " + what);
+                check(bitwise_equal(profiled[s], gpu[s]), "profiled loop equals graph replay, " + what);
+            }
+        }
+        const double cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / p.steps;
+        const double gpu_ms = std::chrono::duration<double, std::milli>(t3 - t2).count() / p.steps;
+        std::printf("  %-58s %2d species, %4d steps: max rel diff %.2e, %zu cells differ bitwise (CPU %.2f, GPU %.3f ms/step)\n",
+                    what.c_str(), count, p.steps, worst, bits, cpu_ms, gpu_ms);
+        return bits;
+    }
+
+    void test_evolver_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        using cross_section::Isotope;
+        const std::vector<Isotope> network = {Isotope::O16, Isotope::N15, Isotope::N14, Isotope::C13, Isotope::C12,
+                                              Isotope::B11, Isotope::B10, Isotope::Be10, Isotope::Be9, Isotope::Be7};
+        const std::vector<double> network_weights = {1, 0, 0.1, 0, 1, 0, 0, 0, 0, 0};
+        const std::vector<Isotope> mixed = {Isotope::O16, Isotope::C12, Isotope::Proton, Isotope::B10, Isotope::Be10};
+        const std::vector<double> mixed_weights = {1, 1, 3, 0, 0};
+        {
+            const SpatialGrid &grid = small;
+            Field2D vr(grid, Field2D::Location::RadialFace), vz(grid, Field2D::Location::VerticalFace);
+            for (int i = 1; i <= grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j) vr(i, j) = 0.1 * std::cos(i + j);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 1; j <= grid.nz(); ++j) vz(i, j) = 0.1 * std::sin(i - j);
+            Field2D vr0(grid, Field2D::Location::RadialFace), vz0(grid, Field2D::Location::VerticalFace);
+            Field2D gas(grid), pp_gas(grid);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j) {
+                    gas(i, j) = (i * j) % 7 == 3 ? 0.0 : 100.0 * (1.0 + 0.3 * std::cos(i * j)); // Gamma*dt ~ 0.3
+                    pp_gas(i, j) = 1e6 * gas(i, j); // pp removal ~0.1 per pp step of 0.05
+                }
+            Field3D profile(grid, small_Rg);
+            initialize_CR_source(profile, grid, small_Rg, 1.2, 0.3, 0.0, 2.3, "thin_disk", 300.0);
+            const cr_diffusion::DiffusionModel model(0.02, 0.33, 3e3), no_vA(0.02, 0.33, 0.0);
+            const auto kernel = write_pp_kernel(small_Rg);
+
+            struct Case {
+                const char *label;
+                bool wind, vA, nuclear, proton;
+                const char *pp;
+                int steps, adv, mom, pp_interval;
+            };
+            const Case cases[] = {
+                {"network, all intervals 1", true, true, true, false, "off", 10, 1, 1, 1},
+                {"network, intervals 3/4/5, tails", true, true, true, false, "off", 11, 3, 4, 5},
+                {"network, intervals 4/2, divisible", true, true, true, false, "off", 8, 4, 2, 2},
+                {"network, steps < intervals", true, true, true, false, "off", 5, 7, 9, 9},
+                {"network, no wind (no advection), tails", false, true, true, false, "off", 10, 3, 4, 4},
+                {"network, no wind, vA = 0 (no momentum)", false, false, true, false, "off", 10, 3, 4, 4},
+                {"proton, intervals 2/3, pp discrete 5 + tail", true, true, false, true, "discrete", 13, 2, 3, 5},
+                {"proton, pp continuous 5 + tail", true, true, false, true, "continuous", 13, 2, 3, 5},
+                {"proton, pp discrete, steps < pp interval", true, true, false, true, "discrete", 4, 2, 3, 5},
+                {"proton, pp discrete 4, divisible", true, true, false, true, "discrete", 12, 3, 4, 4},
+                {"mixed with proton, nuclear + pp discrete", true, true, true, false, "discrete", 11, 3, 2, 4},
+                {"mixed with proton, nuclear + pp continuous", true, true, true, false, "continuous", 11, 3, 2, 4},
+                {"proton, no wind, vA = 0, pp discrete", false, false, false, true, "discrete", 9, 2, 2, 2},
+            };
+            for (const Case &c : cases) {
+                const bool is_mixed = c.nuclear && std::string(c.pp) != "off";
+                const std::vector<Isotope> isotopes = c.proton ? std::vector<Isotope>{Isotope::Proton} : is_mixed ? mixed : network;
+                const std::vector<double> weights = c.proton ? std::vector<double>{1.0} : is_mixed ? mixed_weights : network_weights;
+                const LoopSetup p{grid, small_Rg, gas, pp_gas, c.vA ? model : no_vA, c.wind ? vr : vr0, c.wind ? vz : vz0, profile,
+                                  isotopes, weights, 0.01, 1.7, c.steps, c.adv, c.mom, c.pp_interval, c.pp, kernel};
+                compare_loop(p, c.wind, c.wind || c.vA, c.nuclear, std::string("evolver test grid, ") + c.label);
+            }
+            // Missing tail solvers and a missing proton index are rejected.
+            {
+                const LoopSetup p{grid, small_Rg, gas, pp_gas, model, vr, vz, profile, {Isotope::Proton}, {1.0},
+                                  0.01, 1.7, 7, 3, 3, 3, "discrete", kernel};
+                LoopSolvers s(p);
+                const std::vector<Field3D> zero(1, Field3D(grid, small_Rg));
+                auto rejects = [&](GpuEvolver::Operators op, const char *what) {
+                    bool thrown = false;
+                    try { GpuEvolver e(zero, profile, {1.0}, 0.01, 1.7, {7, 3, 3, 3}, op); } catch (const std::invalid_argument &) { thrown = true; }
+                    check(thrown, what);
+                };
+                GpuEvolver::Operators a{s.diffusion}, m{s.diffusion}, q{s.diffusion};
+                a.advection = &s.advection;
+                rejects(a, "evolver rejects advection without its tail");
+                m.momentum = &s.momentum;
+                rejects(m, "evolver rejects momentum without its tail");
+                q.pp = &*s.pp;
+                rejects(q, "evolver rejects pp without the proton index");
+            }
+            std::filesystem::remove(kernel);
+        }
+
+        // The codex grid and model.cfg physics (McMillan gas with CGM and local bubble, wind
+        // 100 km/s z_constant, thin-disk source with a 3 PV cutoff, vA = 30 km/s), dt = 160 yr,
+        // with the intervals scaled down so that a short run has several main steps and tails.
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        Field2D vR(grid, Field2D::Location::RadialFace), vZ(grid, Field2D::Location::VerticalFace);
+        initialize_wind_velocity(vR, vZ, grid, 100.0, "z_constant", 0.5, 5.0);
+        Field2D gas(grid);
+        initialize_gas(gas, 0.001, grid, "McMillan", true, true);
+        Field3D profile(grid, Rg);
+        initialize_CR_source(profile, grid, Rg, 10.0, 0.010, 0.0, 2.0, "thin_disk", 3e6);
+        const auto model = codex_diffusion_model();
+        const bool have_table = std::filesystem::exists("pp_pythia8318_10PV.csv");
+        const LoopSetup proton_run{grid, Rg, gas, gas, model, vR, vZ, profile, {Isotope::Proton}, {1.0}, 160.0, 1e-8,
+                                   50, 6, 18, 18, "continuous", {}};
+        compare_loop(proton_run, true, true, false, "evolver codex grid, proton, intervals 6/18, pp continuous");
+        if (have_table) {
+            const LoopSetup table_run{grid, Rg, gas, gas, model, vR, vZ, profile, {Isotope::Proton}, {1.0}, 160.0, 1e-8,
+                                      50, 6, 18, 18, "discrete", "pp_pythia8318_10PV.csv"};
+            compare_loop(table_run, true, true, false, "evolver codex grid, proton, pp Pythia 10 PV table", false);
+        } else {
+            std::puts("  evolver codex grid: pp_pythia8318_10PV.csv not found here, Pythia table case skipped");
+        }
+        const LoopSetup network_run{grid, Rg, gas, gas, model, vR, vZ, profile, network, network_weights, 160.0, 1e-8,
+                                    20, 6, 9, 9, "off", {}};
+        compare_loop(network_run, true, true, true, "evolver codex grid, network, intervals 6/9", false);
+    }
+
 } // namespace
 
 int main() {
@@ -970,6 +1268,9 @@ int main() {
 
         test_pp_all(small, small_Rg);
         std::puts("CUDA step C8: pp losses: discrete bitwise equal to the CPU, continuous within 1e-12.");
+
+        test_evolver_all(small, small_Rg);
+        std::puts("CUDA step C9: GpuEvolver time loop (three intervals, tails, pp) equal to the codex main.cpp loop.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;
