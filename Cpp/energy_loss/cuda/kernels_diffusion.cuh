@@ -1,0 +1,50 @@
+#pragma once
+// CN-ADI spatial diffusion on the device (CUDA_PORT.md step 4).
+// Reproduces cr_diffusion::Solver::advance(Field3D &) for every species at once,
+// from the solver's exported Thomas factors (Solver::Tables):
+//   1. R sweep, one thread per line (s, k, j):
+//        line_i = n(i,j) + half_dt * (lz_j (n(i,j-1) - n(i,j)) + uz_j (n(i,j+1) - n(i,j)))
+//        Thomas over i with the radial factors -> scratch
+//   2. z sweep, one thread per line (s, k, i): the same with the axes swapped,
+//        reading scratch and writing the state, plus this row's z ghosts
+//   3. R ghost rows (launch_radial_ghosts, kernels_boundary.cuh).
+// Ghost values follow apply_boundary_conditions (reflecting lower faces, zero
+// outer ghosts). They are applied inline where a sweep reads them, so the input
+// ghosts are ignored exactly as on the CPU. Every operation is rounded
+// separately (__dmul_rn, __dadd_rn, __dsub_rn), with no FMA contraction, in the
+// same order as the CPU expressions, so a non-contracting host build matches bitwise.
+
+#include "cuda_check.cuh"
+#include "device_state.cuh"
+#include "device_tables.cuh"
+
+namespace cr_cuda {
+
+    class DeviceDiffusion {
+    public:
+        explicit DeviceDiffusion(const cr_diffusion::Solver::Tables &t);
+
+        // Advances every species of state by one diffusion step dt (fixed by the tables).
+        // Uses an internal scratch array of the state's size, allocated on first use.
+        void apply(StateView state, cudaStream_t stream = nullptr);
+        // Allocates the scratch array for state; apply() calls it. Call it before
+        // capturing apply() in a CUDA graph (no allocation during stream capture).
+        void prepare(StateView state);
+
+        // False when the CPU solver would return without touching the density
+        // (half_dt == 0, or uniform D == 0). apply() is then a no-op, ghosts included.
+        bool active() const noexcept { return active_; }
+
+    private:
+        DeviceDiffusionTables tables_;
+        DiffusionView view_;
+        bool active_;
+        DeviceBuffer<double> scratch_;
+    };
+
+    // Low-level launches. scratch has the layout of state (at least
+    // species * species_stride elements); only its physical cells are used.
+    void launch_diffusion_radial(StateView state, double *scratch, DiffusionView t, cudaStream_t stream = nullptr);
+    void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream = nullptr);
+
+} // namespace cr_cuda

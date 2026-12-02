@@ -1,0 +1,26 @@
+# GPU run of cr_solver_cuda (CUDA_PORT.md step 8). From Cpp/energy_loss, after `make cuda`:
+#   sed 's|^output_directory = .*|output_directory = output/cr_solver_cuda|' model.cfg > model_cuda.cfg
+#   condor_submit cuda/cr_solver_cuda.sub            (or config=<file>; default model_cuda.cfg)
+#   condor_q                             (wait until the job leaves the queue)
+#   cat cuda/logs/cr_solver_cuda.*.out cuda/logs/cr_solver_cuda.*.err
+#   python3 compare.py output/cr_solver output/cr_solver_cuda
+# The config's output_directory must be a relative path under output/, which is
+# transferred back into Cpp/energy_loss/output/ when the job ends.
+universe                = vanilla
+executable              = cuda/gpu_job.sh
+arguments               = cr_solver_cuda $(config:model_cuda.cfg)
+transfer_input_files    = cr_solver_cuda, $(config:model_cuda.cfg)
+transfer_output_files   = output
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+
+request_gpus   = 1
+# Any Ampere card: RTX 3090 (8.6) or A100 (8.0). Use "Capability == 8.6" to force a 3090.
+require_gpus   = Capability >= 8.0
+request_cpus   = 1
+request_memory = 2 GB
+
+output = cuda/logs/cr_solver_cuda.$(Cluster).out
+error  = cuda/logs/cr_solver_cuda.$(Cluster).err
+log    = cuda/logs/cr_solver_cuda.$(Cluster).log
+queue

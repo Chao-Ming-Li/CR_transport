@@ -26,3 +26,4 @@ Cpp/energy_loss/test_*
 !Cpp/energy_loss/test_*.cu
 Cpp/energy_loss/*_omp
 Cpp/energy_loss/output/
+Cpp/energy_loss/cr_solver_cuda

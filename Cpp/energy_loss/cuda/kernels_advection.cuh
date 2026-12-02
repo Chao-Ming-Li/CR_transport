@@ -1,0 +1,54 @@
+#pragma once
+// Conservative cylindrical advection on the device (CUDA_PORT.md step 5).
+// Reproduces cr_advection::Solver::advance(Field3D &) for every species at once,
+// from the solver's exported tables, for every Options combination
+// (Constant/PLM, Minmod/VanLeer/MC, Euler/SSPRK2, Unsplit/RadialThenVertical).
+//
+// One Euler stage out = base + dt * L(in) is two launches:
+//   flux kernel, thread = face: fr[(sk*(nR+1) + i)*nz + j] for faces i = 1..nR and
+//     fz[(sk*nR + i)*(nz+1) + j] for faces j = 1..nz. Face 0 stays zero (reflecting).
+//     Each shared face is computed once, so neighbours never disagree.
+//   update kernel, thread = cell: value = 0 - (fr_up - fr_lo)/V - (fz_up - fz_lo)/dz,
+//     out = base + dt * value.
+// SSPRK2 writes its stages to a scratch copy and averages 0.5*n + 0.5*stage into
+// the state; Euler and the split scheme update the state in place (each update
+// reads only flux arrays and its own cell). Finally the ghosts are filled as
+// apply_boundary_conditions does. Ghost values the stencils read are applied
+// inline, so input ghosts are ignored as on the CPU. All arithmetic is rounded
+// per operation (no FMA), in the CPU expression order.
+
+#include "cuda_check.cuh"
+#include "device_state.cuh"
+#include "device_tables.cuh"
+
+namespace cr_cuda {
+
+    class DeviceAdvection {
+    public:
+        explicit DeviceAdvection(const cr_advection::Solver::Tables &t);
+
+        // One advection step with the construction dt.
+        void apply(StateView state, cudaStream_t stream = nullptr) { apply(state, view_.dt, stream); }
+        // One step with another dt: equals a CPU solver built with that dt and the
+        // same grid, velocities and options (advection_interval's final partial step).
+        // dt == 0 is a no-op, ghosts included, as on the CPU.
+        void apply(StateView state, double dt, cudaStream_t stream = nullptr);
+
+        // Allocates (and zeroes) the flux and stage arrays for state's shape. apply()
+        // calls it; call it before capturing apply() in a CUDA graph, because
+        // allocation and cudaMemset are not allowed during stream capture.
+        void prepare(StateView state);
+
+        const AdvectionView &view() const noexcept { return view_; }
+
+    private:
+        // out = base + dt L(in); with average != nullptr, average = 0.5 average + 0.5 (base + dt L(in)) instead.
+        void euler(StateView state, const double *in, const double *base, double *out, double *average, double dt,
+                   bool radial, bool vertical, cudaStream_t stream);
+        DeviceAdvectionTables tables_;
+        AdvectionView view_;
+        DeviceBuffer<double> stage_, fr_, fz_;
+        std::size_t planes_ = 0; // species * nrigidity the flux arrays are sized for.
+    };
+
+} // namespace cr_cuda

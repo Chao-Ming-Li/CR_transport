@@ -14,7 +14,16 @@ SOURCES = configuration.cpp field.cpp initialization.cpp spatial_solver.cpp mome
 HEADERS = configuration.hpp field.hpp initialization.hpp spatial_solver.hpp momentum_solver.hpp nuclear_solver.hpp cross_section.hpp pp_solver.hpp
 TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear test_gas test_pp
 
-.PHONY: all openmp test test-openmp clean
+# CUDA backend (CUDA_PORT.md, CUDA_PORT_CODEX.md). Needs nvcc >= 12 for -std=c++20; not part of all/test.
+# CUDA_ARCH lists compute capabilities: 86 = RTX 3090, 80 = A100.
+# Port to this branch in progress (CUDA_PORT_CODEX.md): the cuda targets build again from step C2.
+NVCC ?= nvcc
+CUDA_ARCH ?= 80 86
+NVCCFLAGS ?= -O3 -std=c++20 $(foreach a,$(CUDA_ARCH),-gencode arch=compute_$(a),code=sm_$(a)) -Xcompiler -Wall,-Wextra
+CUDA_HEADERS = cuda/cuda_check.cuh cuda/device_state.cuh cuda/device_tables.cuh cuda/kernels_source.cuh cuda/kernels_diffusion.cuh cuda/kernels_boundary.cuh cuda/kernels_advection.cuh cuda/kernels_momentum.cuh cuda/kernels_nuclear.cuh cuda/gpu_evolver.cuh
+CUDA_SOURCES = cuda/kernels_source.cu cuda/kernels_diffusion.cu cuda/kernels_boundary.cu cuda/kernels_advection.cu cuda/kernels_momentum.cu cuda/kernels_nuclear.cu cuda/gpu_evolver.cu
+
+.PHONY: all openmp test test-openmp cuda test-cuda clean
 all: cr_solver
 openmp: cr_solver_omp
 
@@ -42,5 +51,18 @@ test: $(TESTS)
 	./test_gas
 	./test_pp
 
+# cr_solver_cuda: main.cpp with the time loop on the GPU (same config and outputs as cr_solver).
+cuda: test_cuda cr_solver_cuda
+
+cr_solver_cuda: main_cuda.cpp $(CUDA_SOURCES) $(SOURCES) $(HEADERS) $(CUDA_HEADERS)
+	$(NVCC) $(NVCCFLAGS) main_cuda.cpp $(CUDA_SOURCES) $(SOURCES) -o $@
+
+test_cuda: test_cuda.cu $(CUDA_SOURCES) $(SOURCES) $(HEADERS) $(CUDA_HEADERS)
+	$(NVCC) $(NVCCFLAGS) test_cuda.cu $(CUDA_SOURCES) $(SOURCES) -o $@
+
+# Needs a GPU: on a login node without one, submit cuda/test_cuda.sub instead.
+test-cuda: test_cuda
+	./test_cuda
+
 clean:
-	rm -f cr_solver cr_solver_omp $(TESTS) $(addsuffix _omp,$(TESTS))
+	rm -f cr_solver cr_solver_omp cr_solver_cuda test_cuda $(TESTS) $(addsuffix _omp,$(TESTS))

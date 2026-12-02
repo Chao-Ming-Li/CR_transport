@@ -1,0 +1,99 @@
+# GPU 版移植到 codex/pde（caaaa007）的计划
+
+目标：让 GPU 版跑出 `codex/pde` 分支提交 `caaaa00`（即 caaaa007 文件夹）的物理，
+并像第 1–9 步一样逐位（bitwise）复现该分支的 CPU 求解器。
+现有 GPU 代码（`claude/pde` 的 `a86f2d1`）复现的是 2026-11-17 分叉后 `claude/pde` 的 CPU 物理，见 `CUDA_PORT.md`。
+
+## 需要先定的三件事
+
+1. **分支基础（推荐：从 codex/pde 新开分支）**
+   从 `origin/codex/pde`（`caaaa00`）新建分支 `claude/pde-codex`，用
+   `git checkout claude/pde -- <路径>` 把 `cuda/`、`test_cuda.cu`、`main_cuda.cpp`、`compare.py` 和 Makefile 里的 CUDA 部分搬过来，再逐个改。
+   不要直接合并两个分支：`spatial_solver`、`momentum_solver`、`nuclear_solver` 两边都大改过，冲突多，
+   还会把 `claude/pde` 的 CPU 加速混进 codex 的 CPU 代码，改变它的结果。
+2. **逐位相等的原则（推荐：除 pp 连续模型外都逐位相等）**
+   codex CPU 代码只加 `tables()` 导出接口，不改任何算术；GPU kernel 按 codex 的表达式顺序写。
+3. **pp 连续损失模型无法逐位相等（推荐：接受容差）**
+   `cr_pp` 的连续模型每步按密度现算 `std::log` / `std::expm1`。CUDA 的 `log`、`expm1` 与主机 libm 不保证同一结果（可能差 1 ulp），
+   而这些值依赖每步的密度，不能预先在主机上算好。建议这一个算子用相对差 ≤ 1e-12（每步）的标准，并统计实际有多少格点逐位不同。
+   另一条路是在 GPU 上实现正确舍入的 log/expm1，代价大，不推荐。pp 离散模型（Pythia 表）只有乘除法，可以逐位相等。
+
+## 两个版本在算子层面的差别，以及 GPU 要做的事
+
+| 算子 | codex 的 CPU 做法 | GPU 改动 |
+|---|---|---|
+| 源注入 | 只在 profile 非零的格点加 `dt*rate*w*profile` | kernel 跳过 profile == 0 的格点（否则 -0 会变成 +0，逐位不等）。小改 |
+| 扩散 | CN–ADI，公式与运算顺序与现有 kernel 相同（显式半步、Thomas 前代/回代、ghost 规则） | kernel 不用改；只需在 codex 求解器上加回 `tables()`。注意 z 方向分块：nz≈200 时 32 行一块要 52 KB 共享内存，超过 48 KB 会退回到慢的旧 kernel，需改成 16 行一块或申请大于 48 KB 的共享内存 |
+| 对流 | PLM 每个面现算 `dl = xc-xl`、`dr = xr-xc`，用除法 `(c-l)/dl`、`(r-c)/dr`、`(r-l)/(dl+dr)`；更新时除以 `R_center*R_width` 和 `dz`；不跳过速度全零的方向 | 主机导出每个面的 `dl, dr, dl+dr, xf-xc`（正负两侧）以及每格的 `R_center*R_width`、`dz`；kernel 改为除法形式；两个方向总是都算（与 codex 一致）。限制器、clamp、SSPRK2 平均、分裂方式都不变 |
+| 动量（刚度） | 对数刚度上的 Van Leer PLM 守恒平移（remap，可跨多个 bin，clamp 到 ±n），与 CN 扩散做 Strang 分裂：remap(½shift) → CN → remap(½shift)；CN 系统全空间只有一个，右端项用共享面通量 `left*q[k-1]+right*q[k]` 写成；vA=0 时只做一次完整 remap | 新写 kernel。每个空间格点 (s,i,j) 一个线程；remap 需要一列 n 个 mass，放在与状态同布局的全局 scratch 里（按 k*plane 跨步，warp 内访问连续）；沉积顺序与 CPU 循环相同；CN 的右端项与前代在一次上行扫描中完成，回代写回 q。导出 `shifts[i*nz+j]`、`widths`、`left/right/multiplier/upper/inverse_pivot`、边界类型、`has_diffusion` |
+| 核反应 | 产生项 `Σ (decay ? 1 : gas) * rate * q_parent`，再 `q = (q + dt*source) / (1 + dt*(gas*destruction + decay))`；Be10→B10 衰变；排序时把 Be10 放到 B10 前面；转移列表不再按 (parent, bin) 排序 | kernel 的运算顺序跟着改；CSR 每条转移加 `decay` 标记，每个 (s,k) 加 `decay` 速率；更新顺序从表里读，不用改 kernel 逻辑。仍满足“没有物种是自己的母核”，按 bin 并行和共享内存暂存可以保留 |
+| pp 损失（新） | 只作用于质子。离散模型：每格从高刚度到低刚度，`q_j += gas*coef*q_k`（k>j，已更新），再 `/= 1 + gas*removal`。连续模型：每格从上往下，带 log-log minmod 的面因子 | 新写两个 kernel，每格一个线程，在 k 上顺序推进。离散模型 CSR 存 `incoming`，逐位相等；连续模型见上面第 3 点 |
+
+主机端新增的内容（几何网格和嵌套加密、多相气体、5 种风剖面、4 种源剖面和刚度截断、自动 CFL 步长、网格面输出）
+都在初始化阶段完成，GPU 只用它们生成的数组，**不需要 GPU 改动**；`main_cuda.cpp` 照抄 codex 的 `main.cpp`，只替换时间循环。
+
+## 时间循环（GpuEvolver）的改动
+
+- 每步顺序：source → diffusion → advection（到期）→ momentum（到期）→ nuclear → pp（到期）。
+  前四个算子按物种独立、nuclear 和 pp 在所有物种之后，所以“所有物种一起做一个算子”仍与 CPU 的逐物种循环等价。
+- 三个间隔：advection、momentum、pp，各在 `(step+1) % interval == 0` 时用主表，在最后一步不整除时用尾步表：
+  - advection 尾步：同一份表换 dt，算法上等于 CPU 的 `dt * (steps % interval)`（乘法可交换，逐位相同）；主表 dt 是 `dt * min(steps, interval)`。
+  - momentum 尾步：dt 不同时 shift 和 CN 系统都不同，要第二份 `DeviceMomentum` 表。
+  - pp 尾步：第二份表；照抄 codex 的规则：`steps <= pp_interval` 或整除时没有尾步表，最后一步用主表。
+- CUDA graph：按（advection、momentum、pp 是否到期）最多 8 种步型，首次用到时捕获；含尾步的最后一步直接发射。
+  codex 默认配置是 dt = 40 yr、总时长 1e7 yr，即 25 万步、每步计算量小，graph 的收益会比第 9 步明显。
+
+## 步骤与检查表
+
+每一步都要求：所有已有测试仍通过，`make`/`make test`（CPU）不受影响，在本机 A2000 上逐位相等后再进行下一步。
+
+| # | 内容 | 验证 |
+|---|---|---|
+| C0 | 从 `origin/codex/pde` 建分支 `claude/pde-codex`，搬入 CUDA 文件；本机用 MSVC 编译 codex 的 CPU 版和所有 CPU 测试 | codex CPU 测试通过 |
+| C1 | 给 codex 的 diffusion、advection、momentum、nuclear、pp 求解器加 `const` 的 `tables()`；重写 `test_tables.cpp`，用表重建每个算子 | 每个算子与 CPU 逐位相等；加 `tables()` 前后 `cr_solver` 输出逐位相同 |
+| C2 | `device_tables.cuh` 跟着新表改；上传往返测试 | 所有表逐位上传 |
+| C3 | 源注入跳过零格点 | 与 codex 的稀疏注入循环逐位相等 |
+| C4 | 扩散：kernel 不变，在几何网格上重测；z 方向分块按 nz 自动选行数 | 测试网格和默认 codex 网格逐位相等 |
+| C5 | 对流改为除法形式、两个方向都算 | 54 种格式/风组合 + 5 种风剖面逐位相等 |
+| C6 | 动量 kernel 重写（remap + CN Strang） | 4 种边界组合、shift 超过 1 个 bin 和负 shift、vA = 0、ZeroFlux 守恒、默认网格逐位相等 |
+| C7 | 核反应加衰变和新的运算顺序 | 全网络（含 Be10、B10）、重排子集、默认网格逐位相等 |
+| C8 | pp 离散和连续 kernel | 离散逐位相等；连续每步相对差 ≤ 1e-12，报告逐位不同的格点数 |
+| C9 | GpuEvolver：三个间隔、尾步、8 种 graph；`main_cuda.cpp` 换成 codex 流程 | 照抄 codex 主循环的测试逐位相等（pp 连续模型除外） |
+| C10 | 端到端：codex `model.cfg`（总时长缩短，例如 1e5 yr）的质子模式和网络模式，pp 关闭/连续/离散，多种气体剖面；用 `compare.py` 比较 | 逐位相同（pp 连续：≤ 1e-11） |
+| C11 | 性能：在 codex 默认网格（约 140×200 格、60 个 bin）上重新测各算子耗时，调分块大小和 graph | 记录到本文件 |
+| C12 | 3090 上编译、测试和长时间运行（原第 10 步） | 需要集群 |
+
+## 进度
+
+| # | 状态 | 说明 |
+|---|---|---|
+| C0 | 完成（2026-12-02） | 见下方记录 |
+| C1–C12 | 未开始 | |
+
+## 记录（最新在前）
+
+- **C0（2026-12-02）。**
+  - 分支 `claude/pde-codex` 从 `caaaa00` 新建（无上游），放在 git worktree `CR_transport/cuda/CR_advection_codex`；
+    `claude/pde` 仍在 `CR_transport/cuda/CR_advection_claude`，互不影响。
+  - 从 `claude/pde`（`a86f2d1`）搬入：`cuda/` 全部文件、`test_cuda.cu`、`main_cuda.cpp`、`compare.py`、`CUDA_PORT.md`、
+    `test_tables.cpp`（C1 改写的模板，暂不在 `TESTS` 里）。Makefile 加回 `cuda`/`test-cuda`/`cr_solver_cuda`/`test_cuda` 目标，
+    `SOURCES` 用 codex 的（含 `pp_solver.cpp`）。这些 CUDA 目标要到 C2 才能重新编译通过：codex 的求解器还没有 `tables()`。
+  - caaaa007 文件夹与 `caaaa00` 的源码完全相同；唯一的本地改动是 `model.cfg`：`dt_yr = 40`、`wind_profile = radial_saturating`
+    （提交里是 160 和 `z_constant`）。分支上保留提交里的 `model.cfg`，参考运行用文件夹里的设置。
+  - 本机 MSVC 14.44 编译 codex 的 `cr_solver` 和 7 个 CPU 测试，无警告；7 个测试（field、spatial、momentum、
+    diffusion_model、nuclear、gas、pp）全部通过。
+  - 参考运行（未改动的 codex `cr_solver`，供 C1 证明加 `tables()` 不改变结果）：网格 140 × 200、60 个刚度 bin、dt = 40 yr：
+    质子 1000 步（advection 尾步 40 步、momentum 和 pp 尾步 100 步）；网络 200 步；质子 + pp 连续；质子 + pp 离散（Pythia 10 PV 表）；
+    网络 + McMillan 气体 + CGM + local bubble + `z_linear` 风 + `snr` 源。输出都有限、无负值。
+    输出和配置在会话临时目录 `scratchpad/codex_ref`，未改动的 CPU 程序在 `scratchpad/build_codex`；临时目录被清理时可从 `caaaa00` 重新生成。
+  - CPU 单线程（MSVC `/O2`）耗时：质子约 26 ms/步，网络约 900 ms/步。按 dt = 40 yr 跑 1e7 yr（25 万步），网络模式单线程约 62 小时。
+
+## 风险与注意事项
+
+- **codex/pde 还在变。** 计划固定在 `caaaa00`；之后 codex 再有提交，需要重新比对它的 CPU 算子改了什么。
+- **加 `tables()` 不能改变 CPU 结果。** C1 要用加接口前后的 `cr_solver` 输出做逐位比较来证明。
+- **动量 remap 的分支多**（clamp、跨多个 bin、边界外流丢弃、clamp 到边界 bin 的沉积），测试要覆盖每个分支。
+- **signed zero（±0）。** 源注入和“不跳过零速度方向”都会影响 ±0，测试用 memcmp 比较，所以要严格照 codex 的做法。
+- **网格变成非均匀的几何网格**，nz 约 200，z 方向分块的共享内存要重新算（见扩散一行）。
+- **pp 连续模型**是唯一不能逐位相等的地方；如果端到端差异超过 1e-11，再考虑在 GPU 上实现正确舍入的 log。
+- 这些改动都只在本机 A2000（CUDA 13.4 + MSVC）上验证；集群上的 GCC 11.5 + CUDA 12.6 构建要到 C12 才检查。
