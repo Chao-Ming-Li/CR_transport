@@ -7,21 +7,27 @@
 // C5: advection (codex division form, both directions always, five wind profiles).
 // C6: momentum (log-rigidity PLM remap, Strang split around CN diffusion).
 // C7: nuclear reactions (Be10 decay, codex operation order).
+// C8: pp losses (discrete bitwise; continuous to 1e-12, log/expm1 on the device).
 #include "cuda/cuda_check.cuh"
 #include "cuda/device_state.cuh"
 #include "cuda/kernels_advection.cuh"
 #include "cuda/kernels_momentum.cuh"
 #include "cuda/kernels_nuclear.cuh"
+#include "cuda/kernels_pp.cuh"
 #include "cuda/kernels_diffusion.cuh"
 #include "cuda/kernels_source.cuh"
 
 #include "cross_section.hpp"
 #include "initialization.hpp"
+#include "pp_solver.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -824,6 +830,105 @@ namespace {
         }
     }
 
+    // A synthetic discrete pp kernel on any rigidity grid (format of pp_pythia8318.csv).
+    std::filesystem::path write_pp_kernel(const RgGrid &rg) {
+        const auto path = std::filesystem::temp_directory_path() / "pp_test_cuda_kernel.csv";
+        std::ofstream out(path);
+        out << "k,j,R_in_low_GV,R_in_high_GV,sigma_inel_mb,p_yield,n_yield\n" << std::setprecision(17);
+        for (int k = 0; k < rg.size(); ++k)
+            for (int j = 0; j <= k; ++j) {
+                const double yield = j == k ? 0.3 : 0.2 / (1 + k - j);
+                out << k << ',' << j << ',' << rg.face(k) << ',' << rg.face(k + 1) << ',' << 30.0 + k << ','
+                    << 0.7 * yield << ',' << 0.3 * yield << '\n';
+            }
+        return path;
+    }
+
+    // pp on species `proton` of a multi-species state, GPU vs cr_pp::Solver::advance on that species.
+    std::size_t test_pp(const cr_pp::Solver &cpu, const std::vector<Field3D> &initial, int proton, int steps,
+                        double tolerance, const std::string &label) {
+        const DevicePp gpu(cpu.tables());
+        return compare_network_steps(initial, [&](std::vector<Field3D> &q) { cpu.advance(q[proton]); },
+                                     [&](StateView v) { gpu.apply(v, proton); }, steps, label, tolerance);
+    }
+
+    // C8: pp losses.
+    void test_pp_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        constexpr double continuous_tolerance = 1e-12;
+        {
+            const SpatialGrid &grid = small;
+            Field2D gas(grid);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j)
+                    gas(i, j) = (i * j) % 7 == 3 ? 0.0 : 1.0 + 0.5 * std::sin(i + 2.0 * j);
+            const auto path = write_pp_kernel(small_Rg);
+            // dt 3e7 yr: removal ~0.1 per step. The proton is species 1 of 3; the others must not change.
+            const cr_pp::Solver discrete(small_Rg, gas, 3e7, path), continuous(small_Rg, gas, 3e7);
+            std::filesystem::remove(path);
+            for (int start = 0; start < 2; ++start) {
+                const auto initial = start ? signed_zero_initial(grid, small_Rg, 3) : smooth_initial(grid, small_Rg, 3);
+                const std::string what = start ? "signed zeros" : "smooth";
+                test_pp(discrete, initial, 1, 20, 0.0, "pp test grid, discrete, " + what);
+                const std::size_t bits = test_pp(continuous, initial, 1, 20, continuous_tolerance, "pp test grid, continuous, " + what);
+                std::printf("    continuous: %zu cells differ bitwise (device log/expm1)\n", bits);
+            }
+            // A different rigidity grid or a missing species is rejected.
+            {
+                const DevicePp gpu(discrete.tables());
+                DeviceState other(1, Field3D(grid, RgGrid::logarithmic(small_Rg.size() + 2, 1.0, 1e3)));
+                bool thrown = false;
+                try { gpu.apply(other.view(), 0); } catch (const std::invalid_argument &) { thrown = true; }
+                check(thrown, "pp rejects a state with a different rigidity count");
+                DeviceState three(3, Field3D(grid, small_Rg));
+                thrown = false;
+                try { gpu.apply(three.view(), 3); } catch (const std::invalid_argument &) { thrown = true; }
+                check(thrown, "pp rejects a species index outside the state");
+            }
+        }
+
+        // The codex grid with McMillan gas, CGM and local bubble, dt = 160 yr x pp_interval 180,
+        // and a 1e7 yr step that makes the losses strong. Discrete: the bundled Pythia 10 PV table,
+        // which is on the codex rigidity grid.
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        Field2D gas(grid);
+        initialize_gas(gas, 1.0, grid, "McMillan", true, true);
+        const bool have_table = std::filesystem::exists("pp_pythia8318_10PV.csv");
+        for (const double dt : {28800.0, 1e7}) {
+            const std::string step = dt < 1e5 ? "dt 28800 yr" : "dt 1e7 yr";
+            const auto initial = smooth_initial(grid, Rg, 1);
+            if (have_table) {
+                const cr_pp::Solver discrete(Rg, gas, dt, "pp_pythia8318_10PV.csv");
+                test_pp(discrete, initial, 0, 10, 0.0, "pp codex grid, Pythia 10 PV table, " + step);
+            }
+            const cr_pp::Solver continuous(Rg, gas, dt);
+            const std::size_t bits = test_pp(continuous, initial, 0, 10, continuous_tolerance, "pp codex grid, continuous, " + step);
+            std::printf("    continuous: %zu of %d cells differ bitwise\n", bits, grid.nR() * grid.nz() * Rg.size());
+        }
+        if (!have_table) std::puts("  pp codex grid: pp_pythia8318_10PV.csv not found here, Pythia table case skipped");
+
+        // Timing (1 proton species, the pp step every pp_interval base steps).
+        {
+            const cr_pp::Solver continuous(Rg, gas, 28800.0);
+            const DevicePp gpu(continuous.tables());
+            DeviceState state(1, Field3D(grid, Rg));
+            state.upload(smooth_initial(grid, Rg, 1));
+            gpu.apply(state.view(), 0);
+            cudaEvent_t start, stop;
+            CUDA_CHECK(cudaEventCreate(&start));
+            CUDA_CHECK(cudaEventCreate(&stop));
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int n = 0; n < 20; ++n) gpu.apply(state.view(), 0);
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+            CUDA_CHECK(cudaEventDestroy(start));
+            CUDA_CHECK(cudaEventDestroy(stop));
+            std::printf("  pp codex grid, continuous: %.3f ms per pp step\n", ms / 20);
+        }
+    }
+
 } // namespace
 
 int main() {
@@ -862,6 +967,9 @@ int main() {
 
         test_nuclear_all(small, small_Rg);
         std::puts("CUDA step C7: nuclear reactions (Be10 decay, codex order, gas profiles) bitwise equal to the CPU.");
+
+        test_pp_all(small, small_Rg);
+        std::puts("CUDA step C8: pp losses: discrete bitwise equal to the CPU, continuous within 1e-12.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

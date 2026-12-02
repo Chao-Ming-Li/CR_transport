@@ -75,9 +75,26 @@
 | C5 | 完成（2026-12-02） | 见下方记录 |
 | C6 | 完成（2026-12-02） | 见下方记录 |
 | C7 | 完成（2026-12-02） | 见下方记录 |
-| C8–C12 | 未开始 | |
+| C8 | 完成（2026-12-02） | 见下方记录 |
+| C9–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C8（2026-12-02）。**
+  - 新文件 `cuda/kernels_pp.cuh/.cu`：`DevicePp(Tables)`，`apply(state, species)` 只更新状态里的一个物种（main.cpp 的质子）。
+    每个空间格点一个线程，j 最快，k 从最高 bin 往下走，与 CPU 相同，入射的母 bin 都已更新：
+    - 离散：`q_k += (gas*coefficient)*q_parent`（CSR 原顺序），再 `q_k /= 1 + gas*removal_k`；与 CPU 一样每个格点都算（含 gas = 0）。
+    - 连续：gas = 0 的格点跳过；面因子照抄 `face_factor`（log-log minmod、clamp 到 ±10、小指数时用 `1 + 0.5x`），
+      `q_k += ((gas*coefficient)*f_(k+1))*q_(k+1)`，`q_k /= 1 + (gas*removal_k)*f_k`。每 bin 的常数 `expm1(lw)/lw` 在主机上用 CPU 的 libm 算好上传；
+      设备上只有 `log(below/center/above)` 和 `expm1(-exponent)` 用 CUDA 的函数。构造时检查连续模型每个 bin 至多一个入射、且来自 k+1。
+    - Makefile 的 `CUDA_SOURCES/HEADERS` 和 `CUDA_PORTED_*` 都加了这两个文件。
+  - 测试（相对差 = 场内 max|GPU-CPU| / max|CPU|；ghost 和其他物种逐位不变）：
+    - 小网格、3 个物种里的第 2 个、气体含零格点、dt = 3e7 yr（每步 removal 约 0.1）、平滑初值和含 ±0 的初值各 20 步：
+      离散（合成核表）逐位相等；连续相对差 ≤ 3.7e-16，20 步后 629–692 个格点逐位不同。拒绝 bin 数不同的状态和越界的物种序号。
+    - codex 网格、McMillan + CGM + local bubble 气体、dt = 28800 yr（160 yr × pp_interval 180）和 1e7 yr（损失很强）各 10 步：
+      离散用仓库自带的 Pythia 10 PV 表（与 codex 刚度网格一致），逐位相等；连续相对差 1.1e-16（28800 yr，823 / 168 万个格点不同）
+      和 6.7e-16（1e7 yr，47183 个格点不同），都远低于 1e-12。
+  - A2000 上 codex 网格连续模型每个 pp 步 6.3 ms（pp_interval 默认等于 momentum_interval = 180，摊到每步很小）。
 
 - **C7（2026-12-02）。**
   - 核反应 kernel 的结构不变（block = 相邻格点 × 刚度 lane，物种按表里的 `order` 依次更新、每个物种后同步，共享内存暂存），
