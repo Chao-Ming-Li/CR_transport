@@ -178,6 +178,12 @@ Let `V = wind_km_per_s`, `L = wind_reference_kpc`, and `r = sqrt(R² + z²)`.
 | `z_linear` | `(0, V z/L)` |
 | `radial_constant` | `V (R,z)/r` |
 | `radial_linear` | `V (R,z)/L` |
+| `radial_saturating` | `V (R,z)/sqrt(r² + L²)` |
+
+For `radial_saturating`, `V` is the asymptotic speed in the cone core and
+`L` is the launch scale. For a wide nuclear outflow, an example is
+`wind_km_per_s = 300`, `wind_reference_kpc = 0.5`, and
+`wind_half_angle_deg = 60`.
 
 The normal component on each reflecting lower face is zero. The radial
 profiles have a cosine taper from 80% of the half-opening angle to
@@ -185,10 +191,22 @@ profiles have a cosine taper from 80% of the half-opening angle to
 untapered radial field. Linear profiles are uncapped. The constant radial
 profile is singular in direction at the origin and is sampled on faces.
 
-The spatial grid uses capped geometric widths along both axes, starting at
+The spatial grid uses geometric widths along both axes, starting at
 50 pc in R and 20 pc in z. Set `R_growth` and `z_growth` independently in
-[1.01, 1.05] (default 1.03). Widths saturate at 1 kpc, with the final cell
-clipped to the domain boundary. The solver derives the cell counts from the
+[1.01, 1.05] (default 1.03). `R_max_width_kpc` and `z_max_width_kpc` cap
+the widths on each axis (default 1 kpc; 0 leaves the axis uncapped). The
+upwind advection error grows with the cell width along the flow, so keep a
+cap on any axis that carries wind.
+
+`domain_boundary` sets how each axis ends. With `snap` (default) no cell is
+clipped: the boundary is the face with an even cell count nearest
+`R_max_kpc` / `z_max_kpc`, within about one local cell width of the
+requested value. The even count lets `spatial_refinement = -1` merge cell
+pairs. `resolved.cfg` records the actual boundaries, and snapping them again
+gives the same grid. With `clip` the grid ends exactly at the requested
+value and the final cell is shortened; use it to reproduce runs made before
+this option existed. `model.cfg` leaves R uncapped and caps z at 1 kpc on a
+domain of about 100 kpc × 100 kpc. The solver derives the cell counts from the
 grid; any legacy `nR` and `nz` entries are ignored as inputs.
 
 ### Operator timesteps
@@ -205,6 +223,12 @@ The explicit advection CFL check uses the scheduled advection step.
 
 
 ### Gas and source profiles
+
+Every gas cell holds the volume average of the profile over the cell, not
+its value at the cell centre. The disk terms are integrated over z in closed
+form and over R with composite Gauss–Legendre quadrature split at the profile
+kinks and local-bubble edges, so the total gas does not depend on the grid
+and thin layers such as the 15 pc CMZ molecular disk keep their column density.
 
 | `gas_profile` | Base hydrogen-nucleus density |
 |---|---|

@@ -33,10 +33,39 @@ int run_model(int argc, char **argv) {
     const cr_diffusion::DiffusionModel model(D0, delta, vA);
 
     // 2. Construct grids
-    const SpatialGrid grid(AxisGrid::geometric_capped(0.0, R_max, 0.050, 1.0, settings.R_growth),
-                           AxisGrid::geometric_capped(0.0, z_max, 0.020, 1.0, settings.z_growth));
+    // spatial_refinement -1 keeps every other face and +1 inserts cell midpoints, so the
+    // coarse/base/fine grids nest exactly (each coarse cell is 2x2 fine cells).
+    auto nested = [&](const AxisGrid &base) {
+        std::vector<double> faces;
+        if (settings.spatial_refinement < 0) {
+            if (base.size() % 2 != 0)
+                throw std::runtime_error("spatial_refinement = -1 needs an even number of base cells");
+            for (int i = 0; i <= base.size(); i += 2) faces.push_back(base.face(i));
+        } else {
+            for (int i = 0; i < base.size(); ++i) {
+                faces.push_back(base.face(i));
+                if (settings.spatial_refinement > 0) faces.push_back(0.5 * (base.face(i) + base.face(i + 1)));
+            }
+            faces.push_back(base.face(base.size()));
+        }
+        return AxisGrid::from_faces(std::move(faces));
+    };
+    // A zero maximum width leaves that axis purely geometric up to the boundary.
+    const auto max_width = [](double width) {
+        return width > 0.0 ? width : std::numeric_limits<double>::infinity();
+    };
+    const auto base_axis = [&](double upper, double first_width, double width_cap, double growth) {
+        return settings.domain_boundary == "clip"
+            ? AxisGrid::geometric_capped(0.0, upper, first_width, max_width(width_cap), growth)
+            : AxisGrid::geometric_snapped(0.0, upper, first_width, max_width(width_cap), growth);
+    };
+    const SpatialGrid grid(nested(base_axis(R_max, 0.050, settings.R_max_width_kpc, settings.R_growth)),
+                           nested(base_axis(z_max, 0.020, settings.z_max_width_kpc, settings.z_growth)));
     settings.nR = grid.nR();
     settings.nz = grid.nz();
+    // Record the actual boundaries; snapping them again reproduces the same grid.
+    settings.R_max_kpc = grid.R().face(grid.nR());
+    settings.z_max_kpc = grid.z().face(grid.nz());
     const RgGrid Rg = RgGrid::logarithmic(nRg + 1, Rg_min, Rg_max);
     
     // 3. Select isotopes and their source weights.

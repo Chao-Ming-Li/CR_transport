@@ -35,6 +35,28 @@ int main() {
     }
     check(close(volume, std::numbers::pi * 200.0 * 200.0 * 6.0));
 
+    // Snapped grids keep unclipped geometric/capped widths, an even cell count,
+    // and a boundary within one local cell width of the requested value.
+    for (const auto &[target, cap] : {std::pair{100.0, 1e300}, std::pair{100.0, 1.0},
+                                      std::pair{250.0, 1.0}, std::pair{7.3, 1e300}}) {
+        const AxisGrid snapped = AxisGrid::geometric_snapped(0.0, target, 0.05, cap, 1.03);
+        const int n = snapped.size();
+        check(n % 2 == 0);
+        const double boundary = snapped.face(n);
+        check(std::abs(boundary - target) <= std::max(snapped.width(n - 1), snapped.width(n - 2)));
+        for (int i = 1; i < n; ++i) {
+            const double expected = std::min(cap, snapped.width(i - 1) * 1.03);
+            check(close(snapped.width(i), expected) || close(snapped.width(i), cap));
+        }
+        // Snapping the recorded boundary again reproduces the grid.
+        const AxisGrid again = AxisGrid::geometric_snapped(0.0, boundary, 0.05, cap, 1.03);
+        check(again.size() == n && again.face(n) == boundary);
+        // The clipped grid shares every face below the boundary.
+        const AxisGrid clipped = AxisGrid::geometric_capped(0.0, target, 0.05, cap, 1.03);
+        for (int i = 0; i < std::min(n, clipped.size()); ++i)
+            check(snapped.face(i) == clipped.face(i));
+    }
+
     const auto rigidity = RgGrid::logarithmic(61, 1.0, 1e6);
     check(rigidity.size() == 60);
     check(rigidity.face(0) == 1.0 && rigidity.face(60) == 1e6);

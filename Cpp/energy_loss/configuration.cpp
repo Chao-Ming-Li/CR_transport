@@ -53,6 +53,9 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "nz") number >> p.nz;
         else if (key == "R_growth") number >> p.R_growth;
         else if (key == "z_growth") number >> p.z_growth;
+        else if (key == "R_max_width_kpc") number >> p.R_max_width_kpc;
+        else if (key == "z_max_width_kpc") number >> p.z_max_width_kpc;
+        else if (key == "spatial_refinement") number >> p.spatial_refinement;
         else if (key == "nRg") number >> p.nRg;
         else if (key == "total_time_yr") {
             double time = 0.0;
@@ -94,6 +97,10 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "source_rate") number >> p.source_rate;
         else if (key == "wind_profile") {
             p.wind_profile = value;
+            continue;
+        }
+        else if (key == "domain_boundary") {
+            p.domain_boundary = value;
             continue;
         }
         else if (key == "wind_reference_kpc") number >> p.wind_reference_kpc;
@@ -167,6 +174,13 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!(p.R_growth >= 1.01 && p.R_growth <= 1.05 &&
           p.z_growth >= 1.01 && p.z_growth <= 1.05))
         throw std::runtime_error("Require R_growth and z_growth in [1.01, 1.05]");
+    if (!std::isfinite(p.R_max_width_kpc) || p.R_max_width_kpc < 0.0 ||
+        !std::isfinite(p.z_max_width_kpc) || p.z_max_width_kpc < 0.0)
+        throw std::runtime_error("Require finite R_max_width_kpc and z_max_width_kpc >= 0 (0 = uncapped)");
+    if (p.domain_boundary != "snap" && p.domain_boundary != "clip")
+        throw std::runtime_error("Unknown domain_boundary: " + p.domain_boundary + " (snap | clip)");
+    if (p.spatial_refinement < -1 || p.spatial_refinement > 1)
+        throw std::runtime_error("Require spatial_refinement in {-1, 0, 1}");
     if (p.total_time_yr && (!std::isfinite(*p.total_time_yr) || *p.total_time_yr <= 0.0))
         throw std::runtime_error("Require finite total_time_yr > 0");
     if (p.source_profile != "gaussian" && p.source_profile != "thin_disk" &&
@@ -189,7 +203,8 @@ void validate_model_parameters(const ModelParameters &p) {
     if (!std::isfinite(p.helium_enhancement)) throw std::runtime_error("Nonfinite parameter: helium_enhancement");
     if (!std::isfinite(p.source_rate)) throw std::runtime_error("Nonfinite parameter: source_rate");
     if (p.wind_profile != "z_constant" && p.wind_profile != "z_linear" &&
-        p.wind_profile != "radial_constant" && p.wind_profile != "radial_linear")
+        p.wind_profile != "radial_constant" && p.wind_profile != "radial_linear" &&
+        p.wind_profile != "radial_saturating")
         throw std::runtime_error("Unknown wind_profile: " + p.wind_profile);
     if (!std::isfinite(p.wind_reference_kpc) || p.wind_reference_kpc <= 0.0)
         throw std::runtime_error("Require finite wind_reference_kpc > 0");
@@ -228,6 +243,10 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "nz = " << p.nz << '\n';
     output << "R_growth = " << p.R_growth << '\n';
     output << "z_growth = " << p.z_growth << '\n';
+    output << "R_max_width_kpc = " << p.R_max_width_kpc << '\n';
+    output << "z_max_width_kpc = " << p.z_max_width_kpc << '\n';
+    output << "domain_boundary = " << p.domain_boundary << '\n';
+    output << "spatial_refinement = " << p.spatial_refinement << '\n';
     output << "nRg = " << p.nRg << '\n';
     output << "dt_yr = " << p.dt_yr << '\n';
     output << "R_max_kpc = " << p.R_max_kpc << '\n';

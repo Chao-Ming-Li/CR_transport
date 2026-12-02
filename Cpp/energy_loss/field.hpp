@@ -25,6 +25,12 @@ public:
     // End exactly at upper; the final cell may be shortened.
     static AxisGrid geometric_capped(double lower, double upper, double first_width, double max_width, double ratio);
 
+    // Same widths as geometric_capped, but no cell is clipped: the boundary is
+    // the face nearest target whose cell count is a multiple of `multiple`.
+    // With multiple = 2 the boundary lies within about one local cell width of
+    // target, and the grid can be coarsened by merging cell pairs.
+    static AxisGrid geometric_snapped(double lower, double target, double first_width, double max_width, double ratio, int multiple = 2);
+
     // Arbitrary strictly increasing physical faces.
     // Number of cells is physical_faces.size() - 1.
     static AxisGrid from_faces(std::vector<double> physical_faces);

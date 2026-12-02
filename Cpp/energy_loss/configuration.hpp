@@ -21,6 +21,16 @@ struct ModelParameters {
     int nz;
     double R_growth = 1.03;
     double z_growth = 1.03;
+    // Maximum cell width per axis in kpc; 0 leaves the geometric growth uncapped.
+    double R_max_width_kpc = 1.0;
+    double z_max_width_kpc = 1.0;
+    // snap: end each axis on the even-count face nearest R_max_kpc / z_max_kpc
+    // (within about one local cell width) without clipping a cell; R_max_kpc and
+    // z_max_kpc are then overwritten with the actual boundaries.
+    // clip: end exactly at R_max_kpc / z_max_kpc by shortening the final cell.
+    std::string domain_boundary = "snap";
+    // -1 merges cell pairs, +1 splits every cell in two: nested grids for convergence tests.
+    int spatial_refinement = 0;
     int nRg;
     double dt_yr;
     std::optional<double> total_time_yr;

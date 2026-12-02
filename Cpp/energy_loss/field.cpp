@@ -64,6 +64,25 @@ AxisGrid AxisGrid::geometric_capped(double lower, double upper, double first_wid
     return AxisGrid(std::move(faces));
 }
 
+AxisGrid AxisGrid::geometric_snapped(double lower, double target, double first_width, double max_width, double ratio, int multiple) {
+    if (!(target > lower) || !(first_width > 0.0) || !(ratio >= 1.0) || !(max_width > 0.0) || multiple < 1)
+        throw std::invalid_argument("Invalid geometric_snapped parameters");
+    std::vector<double> faces{lower};
+    double width = first_width;
+    // Stop at the first allowed face at or beyond target; the previous allowed
+    // face lies below target, so the two bracket it.
+    const auto count = [&] { return static_cast<int>(faces.size()) - 1; };
+    while (faces.back() < target || count() % multiple != 0) {
+        faces.push_back(faces.back() + width);
+        width = width >= max_width / ratio ? max_width : width * ratio;
+    }
+    const int upper = count();
+    const int lower_count = upper - multiple;
+    if (lower_count >= multiple && target - faces[lower_count] <= faces[upper] - target)
+        faces.resize(lower_count + 1);
+    return AxisGrid(std::move(faces));
+}
+
 AxisGrid AxisGrid::from_faces(std::vector<double> physical_faces) {
     return AxisGrid(std::move(physical_faces));
 }
