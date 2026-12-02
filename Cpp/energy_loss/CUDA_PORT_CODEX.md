@@ -69,9 +69,26 @@
 |---|---|---|
 | C0 | 完成（2026-12-02） | 见下方记录 |
 | C1 | 完成（2026-12-02） | 见下方记录 |
-| C2–C12 | 未开始 | |
+| C2 | 完成（2026-12-02） | 见下方记录 |
+| C3–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C2（2026-12-02）。**
+  - `cuda/device_tables.cuh` 按 C1 的表重写，每个 `Device*Tables` 多一个 `download()`，从设备数组重建主机端 `Tables`：
+    - `DiffusionView` 加 `active`；其余不变。
+    - `AdvectionView` 去掉倒数（`inverse_*`）和 `radial_active/vertical_active`，改成 `left_spacing/right_spacing/offset`、
+      `radial_volume`、`vertical_width`。`dl+dr` 由 kernel 自己相加（与 CPU 同一次加法，逐位相同）。
+    - `MomentumView` 换成 codex 的 remap + CN：`shifts`、`widths`、`left/right/multiplier/upper/inverse_pivot`、两端边界、`has_diffusion`、`dt`。
+    - `NuclearView` 加 `decay_rate` 和每条转移的 `decay` 标志。
+    - 新增 `PpView`/`DevicePpTables`：`continuous`、`gas`、`log_width`（离散模型为空）、`removal`、`loss`、CSR `offsets/parent/coefficient`。
+  - 新测试 `test_cuda_tables.cu`（Makefile 目标 `test_cuda_tables`，`make cuda`/`make test-cuda` 现在只构建和运行它）：
+    在小的非均匀网格和 codex 尺寸网格（140 × 200、60 个 bin）上，为 5 个算子的 13 种配置
+    （扩散 3 种、对流 PLM/常数 2 种、动量有/无 Dpp、核反应全网络和子集、pp 连续/离散）上传表，
+    再分别经 `download()` 和经 `view()` 里的裸指针读回，用 memcmp 比较。440 个数组和所有标量逐位相同。
+    view 是 POD（`static_assert` 检查可平凡复制）。A2000 上 nvcc 13.4 + MSVC 编译无警告。
+  - 旧 kernel（advection、momentum、nuclear）和 `gpu_evolver`、`test_cuda.cu`、`main_cuda.cpp` 还用旧的 view 字段，
+    暂时编译不过；它们在 C3–C9 各自那一步改到新表上，再加回 `cuda` 目标。扩散 kernel 不用改，C4 时连同 `test_cuda` 的扩散部分一起重新编译测试。
 
 - **C1（2026-12-02）。**
   - 五个求解器各加一个 `Tables` 结构和 `tables() const`，只读、只复制，不改任何已有成员或计算：

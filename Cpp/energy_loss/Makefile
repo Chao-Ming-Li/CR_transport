@@ -16,7 +16,8 @@ TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear 
 
 # CUDA backend (CUDA_PORT.md, CUDA_PORT_CODEX.md). Needs nvcc >= 12 for -std=c++20; not part of all/test.
 # CUDA_ARCH lists compute capabilities: 86 = RTX 3090, 80 = A100.
-# Port to this branch in progress (CUDA_PORT_CODEX.md): the cuda targets build again from step C2.
+# Port to this branch in progress (CUDA_PORT_CODEX.md): test_cuda_tables builds from step C2; the kernels,
+# test_cuda and cr_solver_cuda are ported to the codex tables in C3-C9 and join the cuda target then.
 NVCC ?= nvcc
 CUDA_ARCH ?= 80 86
 NVCCFLAGS ?= -O3 -std=c++20 $(foreach a,$(CUDA_ARCH),-gencode arch=compute_$(a),code=sm_$(a)) -Xcompiler -Wall,-Wextra
@@ -53,17 +54,21 @@ test: $(TESTS)
 	./test_tables
 
 # cr_solver_cuda: main.cpp with the time loop on the GPU (same config and outputs as cr_solver).
-cuda: test_cuda cr_solver_cuda
+cuda: test_cuda_tables
 
 cr_solver_cuda: main_cuda.cpp $(CUDA_SOURCES) $(SOURCES) $(HEADERS) $(CUDA_HEADERS)
 	$(NVCC) $(NVCCFLAGS) main_cuda.cpp $(CUDA_SOURCES) $(SOURCES) -o $@
+
+# Upload round trip of every solver table (C2). Header-only on the CUDA side.
+test_cuda_tables: test_cuda_tables.cu cuda/cuda_check.cuh cuda/device_tables.cuh $(SOURCES) $(HEADERS)
+	$(NVCC) $(NVCCFLAGS) test_cuda_tables.cu $(SOURCES) -o $@
 
 test_cuda: test_cuda.cu $(CUDA_SOURCES) $(SOURCES) $(HEADERS) $(CUDA_HEADERS)
 	$(NVCC) $(NVCCFLAGS) test_cuda.cu $(CUDA_SOURCES) $(SOURCES) -o $@
 
 # Needs a GPU: on a login node without one, submit cuda/test_cuda.sub instead.
-test-cuda: test_cuda
-	./test_cuda
+test-cuda: test_cuda_tables
+	./test_cuda_tables
 
 clean:
-	rm -f cr_solver cr_solver_omp cr_solver_cuda test_cuda $(TESTS) $(addsuffix _omp,$(TESTS))
+	rm -f cr_solver cr_solver_omp cr_solver_cuda test_cuda test_cuda_tables $(TESTS) $(addsuffix _omp,$(TESTS))
