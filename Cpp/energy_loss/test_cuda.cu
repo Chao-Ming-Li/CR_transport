@@ -4,8 +4,10 @@
 // Step 2 (kept): device query, error handling, DeviceBuffer and DeviceState
 // round trips, FP64 bit-exactness. Table uploads: test_cuda_tables.cu (C2).
 // C3: sparse source injection. C4: CN-ADI diffusion (codex grids, z tile sizes).
+// C5: advection (codex division form, both directions always, five wind profiles).
 #include "cuda/cuda_check.cuh"
 #include "cuda/device_state.cuh"
+#include "cuda/kernels_advection.cuh"
 #include "cuda/kernels_diffusion.cuh"
 #include "cuda/kernels_source.cuh"
 
@@ -439,6 +441,151 @@ namespace {
         }
     }
 
+    // smooth_initial with signed zeros: every 7th physical cell -0.0, every 11th +0.0.
+    // Zero fluxes (no wind) still change -0.0 to +0.0 on the CPU, which always computes both directions.
+    std::vector<Field3D> signed_zero_initial(const SpatialGrid &grid, const RgGrid &Rg, int species) {
+        std::vector<Field3D> q = smooth_initial(grid, Rg, species);
+        std::size_t n = 0;
+        for (Field3D &f : q)
+            for (int k = 0; k < Rg.size(); ++k)
+                for (int i = 0; i < grid.nR(); ++i)
+                    for (int j = 0; j < grid.nz(); ++j, ++n) {
+                        if (n % 7 == 0) f(k, i, j) = -0.0;
+                        else if (n % 11 == 0) f(k, i, j) = 0.0;
+                    }
+        return q;
+    }
+
+    const char *name(cr_advection::Reconstruction r) { return r == cr_advection::Reconstruction::Constant ? "Constant" : "PLM"; }
+    const char *name(cr_advection::Limiter l) {
+        return l == cr_advection::Limiter::Minmod ? "Minmod" : l == cr_advection::Limiter::VanLeer ? "VanLeer" : "MC";
+    }
+
+    // C5: advection, GPU vs cr_advection::Solver::advance(Field3D&) per species.
+    void test_advection_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        using namespace cr_advection;
+        {
+            const SpatialGrid &grid = small;
+            // Mixed-sign winds (both directions, every PLM side), a pure vertical wind, and no wind.
+            Field2D vr(grid, Field2D::Location::RadialFace), vz(grid, Field2D::Location::VerticalFace);
+            for (int i = 1; i <= grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j) vr(i, j) = 0.1 * std::cos(i + j);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 1; j <= grid.nz(); ++j) vz(i, j) = 0.1 * std::sin(i - j);
+            Field2D vz_only(grid, Field2D::Location::VerticalFace), vr_zero(grid, Field2D::Location::RadialFace),
+                vz_zero(grid, Field2D::Location::VerticalFace);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 1; j <= grid.nz(); ++j) vz_only(i, j) = 0.05;
+
+            const std::vector<Field3D> initial = signed_zero_initial(grid, small_Rg, 2);
+            int cases = 0;
+            for (int wind = 0; wind < 3; ++wind)
+                for (auto r : {Reconstruction::Constant, Reconstruction::PLM})
+                    for (auto l : {Limiter::Minmod, Limiter::VanLeer, Limiter::MC})
+                        for (auto ti : {TimeIntegrator::Euler, TimeIntegrator::SSPRK2})
+                            for (auto sp : {Splitting::Unsplit, Splitting::RadialThenVertical}) {
+                                if (sp == Splitting::RadialThenVertical && ti != TimeIntegrator::Euler) continue;
+                                Options o;
+                                o.reconstruction = r; o.limiter = l; o.integrator = ti; o.splitting = sp;
+                                Solver cpu(grid, wind == 0 ? vr : vr_zero, wind == 0 ? vz : wind == 1 ? vz_only : vz_zero, 0.01, o);
+                                DeviceAdvection gpu(cpu.tables());
+                                const std::string what = std::string("advection ") + (wind == 0 ? "mixed" : wind == 1 ? "z-only" : "no-wind") +
+                                                         " " + name(r) + " " + name(l) + " " +
+                                                         (ti == TimeIntegrator::Euler ? "Euler" : "SSPRK2") +
+                                                         (sp == Splitting::Unsplit ? "" : " split");
+                                compare_steps(initial, [&](Field3D &q) { cpu.advance(q); }, [&](StateView v) { gpu.apply(v); }, 20,
+                                              what, 0.0, false);
+                                ++cases;
+                            }
+            check(cases == 54, "advection case count");
+            std::printf("  advection test grid: %d scheme/wind cases (18 with no wind), 2 species with signed zeros, "
+                        "1 and 20 steps: 0 cells differ bitwise\n", cases);
+
+            // The old claude/pde shortcut (skip a direction whose velocities are all zero) would
+            // keep -0.0 where the CPU now produces +0.0: check the test data can tell.
+            {
+                Solver cpu(grid, vr_zero, vz_zero, 0.01);
+                std::vector<Field3D> q = initial;
+                cpu.advance(q.front());
+                std::size_t flipped = 0;
+                for (int k = 0; k < small_Rg.size(); ++k)
+                    for (int i = 0; i < grid.nR(); ++i)
+                        for (int j = 0; j < grid.nz(); ++j)
+                            flipped += std::signbit(initial.front()(k, i, j)) && !std::signbit(q.front()(k, i, j));
+                check(flipped > 0, "no-wind advection turns -0.0 into +0.0 on the CPU");
+                std::printf("  advection no-wind: CPU turns %zu signed zeros into +0.0; the GPU matches\n", flipped);
+            }
+
+            // A different step dt equals a CPU solver built with that dt (final partial interval).
+            {
+                Solver cpu(grid, vr, vz, 0.0037);
+                DeviceAdvection gpu(Solver(grid, vr, vz, 0.01).tables());
+                compare_steps(initial, [&](Field3D &q) { cpu.advance(q); }, [&](StateView v) { gpu.apply(v, 0.0037); }, 20,
+                              "advection test grid, dt override");
+            }
+            // dt = 0: the CPU returns without touching the density, ghosts included.
+            {
+                DeviceAdvection zero(Solver(grid, vr, vz, 0.0).tables());
+                std::vector<Field3D> q = initial, back = initial;
+                DeviceState state(2, q.front());
+                state.upload(q);
+                zero.apply(state.view());
+                state.download(back);
+                for (int s = 0; s < 2; ++s) check(bitwise_equal(q[s], back[s]), "advection with dt = 0 leaves the state untouched");
+            }
+        }
+
+        // The codex grid with each codex wind profile (100 km/s, model.cfg reference 0.5 kpc
+        // and half angle 5 deg), default options. dt = 9600 yr is model.cfg's advection step
+        // (dt 160 yr x advection_interval 60); 6e4 yr is a stiffer one (vertical CFL ~0.3).
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        const std::vector<Field3D> network = signed_zero_initial(grid, Rg, 10), proton = signed_zero_initial(grid, Rg, 1);
+        for (const char *profile : {"z_constant", "z_linear", "radial_constant", "radial_linear", "radial_saturating"}) {
+            Field2D wR(grid, Field2D::Location::RadialFace), wZ(grid, Field2D::Location::VerticalFace);
+            initialize_wind_velocity(wR, wZ, grid, 100.0, profile, 0.5, 5.0);
+            for (const double dt : {9600.0, 6e4}) {
+                Solver cpu(grid, wR, wZ, dt);
+                DeviceAdvection gpu(cpu.tables());
+                const bool full = std::string(profile) == "z_constant" && dt == 9600.0;
+                compare_steps(full ? network : proton, [&](Field3D &q) { cpu.advance(q); }, [&](StateView v) { gpu.apply(v); }, 10,
+                              std::string("advection codex grid, ") + profile + ", dt " + (dt == 9600.0 ? "9600" : "6e4") + " yr");
+            }
+        }
+        {
+            Field2D wR(grid, Field2D::Location::RadialFace), wZ(grid, Field2D::Location::VerticalFace);
+            initialize_wind_velocity(wR, wZ, grid, 300.0, "radial_saturating", 2.0, 90.0);
+            Solver cpu(grid, wR, wZ, 9600.0);
+            DeviceAdvection gpu(cpu.tables());
+            compare_steps(proton, [&](Field3D &q) { cpu.advance(q); }, [&](StateView v) { gpu.apply(v); }, 10,
+                          "advection codex grid, radial_saturating 300 km/s, 90 deg");
+        }
+
+        // Timing: model.cfg wind and options on the codex grid.
+        {
+            Field2D wR(grid, Field2D::Location::RadialFace), wZ(grid, Field2D::Location::VerticalFace);
+            initialize_wind_velocity(wR, wZ, grid, 100.0, "z_constant", 0.5, 5.0);
+            DeviceAdvection gpu(Solver(grid, wR, wZ, 9600.0).tables());
+            for (int species : {1, 10}) {
+                DeviceState state(species, Field3D(grid, Rg));
+                state.upload(smooth_initial(grid, Rg, species));
+                gpu.apply(state.view()); // warm-up, allocates
+                cudaEvent_t start, stop;
+                CUDA_CHECK(cudaEventCreate(&start));
+                CUDA_CHECK(cudaEventCreate(&stop));
+                CUDA_CHECK(cudaEventRecord(start));
+                for (int n = 0; n < 20; ++n) gpu.apply(state.view());
+                CUDA_CHECK(cudaEventRecord(stop));
+                CUDA_CHECK(cudaEventSynchronize(stop));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+                CUDA_CHECK(cudaEventDestroy(start));
+                CUDA_CHECK(cudaEventDestroy(stop));
+                std::printf("  advection codex grid, %2d species, PLM VanLeer SSPRK2: %.3f ms per advection step\n", species, ms / 20);
+            }
+        }
+    }
+
 } // namespace
 
 int main() {
@@ -468,6 +615,9 @@ int main() {
 
         test_diffusion_all(small, small_Rg);
         std::puts("CUDA step C4: diffusion (codex grid, every z tile size) bitwise equal to the CPU.");
+
+        test_advection_all(small, small_Rg);
+        std::puts("CUDA step C5: advection (54 scheme/wind cases, five codex wind profiles) bitwise equal to the CPU.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

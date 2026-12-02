@@ -1,5 +1,5 @@
 #pragma once
-// Conservative cylindrical advection on the device (CUDA_PORT.md step 5).
+// Conservative cylindrical advection on the device (CUDA_PORT.md step 5; codex arithmetic, CUDA_PORT_CODEX.md C5).
 // Reproduces cr_advection::Solver::advance(Field3D &) for every species at once,
 // from the solver's exported tables, for every Options combination
 // (Constant/PLM, Minmod/VanLeer/MC, Euler/SSPRK2, Unsplit/RadialThenVertical).
@@ -8,8 +8,12 @@
 //   flux kernel, thread = face: fr[(sk*(nR+1) + i)*nz + j] for faces i = 1..nR and
 //     fz[(sk*nR + i)*(nz+1) + j] for faces j = 1..nz. Face 0 stays zero (reflecting).
 //     Each shared face is computed once, so neighbours never disagree.
+//   PLM face value as codex face_value(): sl = (c-l)/dl, sr = (r-c)/dr, sc = (r-l)/(dl+dr),
+//     reconstructed = c + slope*(xf-xc), clamped to the two face cells.
 //   update kernel, thread = cell: value = 0 - (fr_up - fr_lo)/V - (fz_up - fz_lo)/dz,
-//     out = base + dt * value.
+//     out = base + dt * value (V = R_center*R_width, divided, not multiplied by an inverse).
+// Both directions are always computed, also where every velocity is zero: the CPU
+// does, and the zero fluxes can change the sign of zero densities.
 // SSPRK2 writes its stages to a scratch copy and averages 0.5*n + 0.5*stage into
 // the state; Euler and the split scheme update the state in place (each update
 // reads only flux arrays and its own cell). Finally the ghosts are filled as

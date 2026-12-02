@@ -72,9 +72,24 @@
 | C2 | 完成（2026-12-02） | 见下方记录 |
 | C3 | 完成（2026-12-02） | 见下方记录 |
 | C4 | 完成（2026-12-02） | 见下方记录 |
-| C5–C12 | 未开始 | |
+| C5 | 完成（2026-12-02） | 见下方记录 |
+| C6–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C5（2026-12-02）。**
+  - 对流 kernel 改成 codex 的算术：PLM 斜率 `(c-l)/dl`、`(r-c)/dr`、`(r-l)/(dl+dr)`（`dl+dr` 在 kernel 里相加），
+    更新时 `/radial_volume[i]`、`/vertical_width[j]`，全部用 `__ddiv_rn`；限制器、clamp、SSPRK2 平均融合、分裂方式、ghost 规则不变。
+    去掉了“速度全零的方向跳过”和对应的 `average_self` kernel：codex 总是两个方向都算，零通量会把 -0.0 变成 +0.0。
+  - 测试（`test_cuda.cu`，全部 0 个格点逐位不同，ghost 也相同）：
+    - 小网格：54 种格式/风组合（常数/PLM × 3 种限制器 × Euler/SSPRK2/分裂 × 混合风/只有 z 风/无风），2 个物种，初始密度含 ±0，1 步和 20 步；
+      dt 覆盖（等于用该 dt 构造的 CPU 求解器）；dt = 0 不动状态。并检查无风时 CPU 确实把 139 个 -0.0 变成 +0.0，GPU 一致。
+    - codex 网格：5 种风剖面（z_constant、z_linear、radial_constant、radial_linear、radial_saturating；100 km/s、参考 0.5 kpc、半角 5°），
+      dt = 9600 yr（model.cfg 的 160 yr × advection_interval 60）和 6e4 yr 各 10 步，z_constant 9600 yr 用 10 个物种；
+      另加 radial_saturating 300 km/s、半角 90°。初始密度含 ±0。
+  - A2000 上 codex 网格、model.cfg 风、PLM VanLeer SSPRK2，每个对流步：1 个物种 15.9 ms，10 个物种 87 ms
+    （advection_interval = 60，摊到每个基本步约 1.5 ms）。主要是 FP64 除法（每格每阶段约 8 次）；为了逐位相等不能换成乘倒数。
+    1 个物种每格耗时是 10 个物种的约 1.8 倍，可能与测试初值里大量次正规数走除法慢路径有关，留到 C11 用真实密度分布再测。
 
 - **C4（2026-12-02）。**
   - 扩散 kernel 的算术不变。`DeviceDiffusion` 改用表里的 `active`（不再从系数推断）。

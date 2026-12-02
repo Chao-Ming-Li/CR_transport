@@ -1,4 +1,4 @@
-// Advection flux / update kernels (CUDA_PORT.md step 5). See kernels_advection.cuh.
+// Advection flux / update kernels (CUDA_PORT.md step 5, CUDA_PORT_CODEX.md C5). See kernels_advection.cuh.
 #include "kernels_advection.cuh"
 #include "kernels_boundary.cuh"
 
@@ -34,12 +34,13 @@ namespace cr_cuda {
             }
         }
 
-        // plm_face<L> of spatial_solver.cpp, including the std::clamp to the two face cells.
+        // PLM branch of face_value() in spatial_solver.cpp, including the std::clamp to the two face cells.
         template <Limiter L>
         __device__ __forceinline__ double plm_face(double l, double c, double r, const AdvectionSideView &s, int f, bool positive) {
-            const double sl = __dmul_rn(__dsub_rn(c, l), s.inverse_left[f]);
-            const double sr = __dmul_rn(__dsub_rn(r, c), s.inverse_right[f]);
-            const double sc = __dmul_rn(__dsub_rn(r, l), s.inverse_central[f]);
+            const double dl = s.left_spacing[f], dr = s.right_spacing[f];
+            const double sl = __ddiv_rn(__dsub_rn(c, l), dl);
+            const double sr = __ddiv_rn(__dsub_rn(r, c), dr);
+            const double sc = __ddiv_rn(__dsub_rn(r, l), __dadd_rn(dl, dr));
             const double reconstructed = __dadd_rn(c, __dmul_rn(limited_slope<L>(sl, sc, sr), s.offset[f]));
             const double neighbor = positive ? r : l;
             const double lo = neighbor < c ? neighbor : c;
@@ -118,11 +119,11 @@ namespace cr_cuda {
             double value = 0.0;
             if (radial) {
                 const double *f = fr + (static_cast<std::size_t>(sk) * (v.nR + 1) + i) * v.nz + j;
-                value = __dsub_rn(value, __dmul_rn(__dsub_rn(f[v.nz], f[0]), t.inverse_radial_volume[i]));
+                value = __dsub_rn(value, __ddiv_rn(__dsub_rn(f[v.nz], f[0]), t.radial_volume[i]));
             }
             if (vertical) {
                 const double *f = fz + (static_cast<std::size_t>(sk) * v.nR + i) * (v.nz + 1) + j;
-                value = __dsub_rn(value, __dmul_rn(__dsub_rn(f[1], f[0]), t.inverse_vertical_width[j]));
+                value = __dsub_rn(value, __ddiv_rn(__dsub_rn(f[1], f[0]), t.vertical_width[j]));
             }
             const std::size_t cell = sk * v.plane + static_cast<std::size_t>(i + NG) * v.row + (j + NG);
             const double result = __dadd_rn(base[cell], __dmul_rn(dt, value));
@@ -130,18 +131,6 @@ namespace cr_cuda {
                 average[cell] = __dadd_rn(__dmul_rn(0.5, average[cell]), __dmul_rn(0.5, result));
             else
                 out[cell] = result;
-        }
-
-        // SSPRK2 average without an active direction: n = 0.5 * n + 0.5 * n. Thread = cell.
-        __global__ void average_self(StateView v, unsigned total) {
-            const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
-            if (n >= total) return;
-            const unsigned cells = static_cast<unsigned>(v.nR) * v.nz;
-            const unsigned sk = n / cells;
-            const int r = static_cast<int>(n - sk * cells);
-            const int i = r / v.nz, j = r - i * v.nz;
-            const std::size_t cell = sk * v.plane + static_cast<std::size_t>(i + NG) * v.row + (j + NG);
-            v.q[cell] = __dadd_rn(__dmul_rn(0.5, v.q[cell]), __dmul_rn(0.5, v.q[cell]));
         }
 
         template <Limiter L, bool Constant>
@@ -163,9 +152,6 @@ namespace cr_cuda {
 
     void DeviceAdvection::euler(StateView state, const double *in, const double *base, double *out, double *average,
                                 double dt, bool radial, bool vertical, cudaStream_t stream) {
-        radial = radial && view_.radial_active;
-        vertical = vertical && view_.vertical_active;
-        if (!radial && !vertical) return; // The CPU only refreshes ghosts, which are applied inline here.
         const unsigned total = static_cast<unsigned>(static_cast<std::size_t>(state.species) * state.nrigidity * state.nR * state.nz);
         if (total == 0) return;
         const bool constant = view_.options.reconstruction == cr_advection::Reconstruction::Constant;
@@ -199,8 +185,7 @@ namespace cr_cuda {
             planes_ = planes;
         }
         const Options &o = view_.options;
-        if (o.splitting != Splitting::RadialThenVertical && o.integrator != TimeIntegrator::Euler &&
-            (view_.radial_active || view_.vertical_active))
+        if (o.splitting != Splitting::RadialThenVertical && o.integrator != TimeIntegrator::Euler)
             stage_.allocate(planes * state.plane);
     }
 
@@ -222,17 +207,11 @@ namespace cr_cuda {
             euler(state, q, q, q, nullptr, dt, false, true, stream);
         } else if (o.integrator == TimeIntegrator::Euler) {
             euler(state, q, q, q, nullptr, dt, true, true, stream);
-        } else if (view_.radial_active || view_.vertical_active) {
+        } else {
             // SSPRK2: stage = n + dt L(n); n = 0.5 n + 0.5 (stage + dt L(stage)), the
             // average fused into the second update (same operations as the CPU).
             euler(state, q, q, stage_.data(), nullptr, dt, true, true, stream);
             euler(state, stage_.data(), stage_.data(), nullptr, q, dt, true, true, stream);
-        } else {
-            const unsigned total = static_cast<unsigned>(static_cast<std::size_t>(state.species) * state.nrigidity * state.nR * state.nz);
-            if (total > 0) {
-                average_self<<<blocks_for(total), THREADS, 0, stream>>>(state, total);
-                CUDA_CHECK_KERNEL();
-            }
         }
         launch_boundary_conditions(state, stream);
     }
