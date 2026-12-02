@@ -145,6 +145,30 @@ void Solver::advance_continuous(Field3D &density) const {
     }
 }
 
+Solver::Tables Solver::tables() const {
+    Tables t;
+    t.continuous = !log_width_.empty();
+    t.nR = gas_.nR();
+    t.nz = gas_.nz();
+    t.n = static_cast<int>(removal_.size());
+    t.gas.resize(static_cast<std::size_t>(t.nR) * t.nz);
+    for (int i = 0; i < t.nR; ++i)
+        for (int j = 0; j < t.nz; ++j)
+            t.gas[static_cast<std::size_t>(i) * t.nz + j] = gas_(i, j);
+    t.log_width = log_width_;
+    t.removal = removal_;
+    t.loss = loss_;
+    t.offsets.assign(1, 0);
+    for (const auto &bin : incoming_) {
+        for (const auto &transfer : bin) {
+            t.parent.push_back(transfer.parent);
+            t.coefficient.push_back(transfer.coefficient);
+        }
+        t.offsets.push_back(static_cast<int>(t.parent.size()));
+    }
+    return t;
+}
+
 void Solver::advance(Field3D &density) const {
     if (!log_width_.empty()) {
         advance_continuous(density);

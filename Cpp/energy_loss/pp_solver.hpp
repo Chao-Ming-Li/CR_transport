@@ -16,6 +16,21 @@ public:
     // Maximum collision optical depth (discrete) or unreconstructed drift number (continuous).
     double max_loss() const;
 
+    // Plain copies of everything advance() uses, for other backends (CUDA).
+    // gas is [i*nz + j]. Incoming transfers into bin j are entries
+    // offsets[j] .. offsets[j+1]-1, in the order advance() adds them.
+    // Discrete: per row, j from top down: q_j += gas*coefficient*q_parent, then
+    //   q_j /= 1 + gas*removal[j]. Continuous (log_width nonempty): see
+    //   advance_continuous(); bin j has at most one incoming entry, from j+1.
+    struct Tables {
+        bool continuous;
+        int nR, nz, n;
+        std::vector<double> gas, log_width, removal, loss;
+        std::vector<int> offsets, parent;
+        std::vector<double> coefficient;
+    };
+    Tables tables() const;
+
 private:
     struct Transfer {
         int parent;

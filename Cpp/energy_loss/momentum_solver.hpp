@@ -26,6 +26,22 @@ namespace cr_momentum {
         // Updates physical spatial cells only; spatial ghosts are untouched.
         void advance(Field3D &q);
 
+        // Plain copies of everything advance() uses, for other backends (CUDA).
+        // Per cell (i, j), with shift = shifts[i*nz + j]:
+        //   no diffusion: remap(shift);
+        //   otherwise remap(0.5*shift), CN solve with left/right/multiplier/upper/
+        //   inverse_pivot and widths (see advance()), remap(0.5*shift).
+        // System arrays have n entries; entry 0 of left/right/multiplier is unused.
+        struct Tables {
+            int nR, nz, n;
+            double dt;
+            Boundary lower, upper_boundary;
+            bool has_diffusion;
+            std::vector<double> shifts, widths;
+            std::vector<double> left, right, multiplier, upper, inverse_pivot;
+        };
+        Tables tables() const;
+
     private:
         int nR_, nz_, n_;
         double dt_;

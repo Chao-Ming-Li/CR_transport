@@ -12,7 +12,7 @@ endif
 
 SOURCES = configuration.cpp field.cpp initialization.cpp spatial_solver.cpp momentum_solver.cpp nuclear_solver.cpp pp_solver.cpp
 HEADERS = configuration.hpp field.hpp initialization.hpp spatial_solver.hpp momentum_solver.hpp nuclear_solver.hpp cross_section.hpp pp_solver.hpp
-TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear test_gas test_pp
+TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear test_gas test_pp test_tables
 
 # CUDA backend (CUDA_PORT.md, CUDA_PORT_CODEX.md). Needs nvcc >= 12 for -std=c++20; not part of all/test.
 # CUDA_ARCH lists compute capabilities: 86 = RTX 3090, 80 = A100.
@@ -50,6 +50,7 @@ test: $(TESTS)
 	./test_nuclear
 	./test_gas
 	./test_pp
+	./test_tables
 
 # cr_solver_cuda: main.cpp with the time loop on the GPU (same config and outputs as cr_solver).
 cuda: test_cuda cr_solver_cuda

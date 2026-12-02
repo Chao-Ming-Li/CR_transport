@@ -207,6 +207,50 @@ namespace cr_advection {
         }
     }
 
+    Solver::Tables Solver::tables() const {
+        const SpatialGrid &g = grid_;
+        Tables t;
+        t.nR = g.nR();
+        t.nz = g.nz();
+        t.dt = dt_;
+        t.options = options_;
+        // Same calls and subtractions as face_value(), so the doubles are identical.
+        auto fill = [&](Tables::Side &side, bool radial, bool positive) {
+            const int n = radial ? g.nR() : g.nz();
+            side.left_spacing.assign(n + 1, 0.0);
+            side.right_spacing.assign(n + 1, 0.0);
+            side.offset.assign(n + 1, 0.0);
+            for (int face = 1; face <= n; ++face) {
+                const int cell = positive ? face - 1 : face;
+                const double xc = radial ? g.radial_centroid(cell) : g.z().center(cell);
+                const double xl = radial ? g.radial_centroid(cell - 1) : g.z().center(cell - 1);
+                const double xr = radial ? g.radial_centroid(cell + 1) : g.z().center(cell + 1);
+                const double xf = radial ? g.R().face(face) : g.z().face(face);
+                side.left_spacing[face] = xc - xl;
+                side.right_spacing[face] = xr - xc;
+                side.offset[face] = xf - xc;
+            }
+        };
+        fill(t.radial_positive, true, true);
+        fill(t.radial_negative, true, false);
+        fill(t.vertical_positive, false, true);
+        fill(t.vertical_negative, false, false);
+        t.radial_face.resize(g.nR() + 1);
+        for (int i = 0; i <= g.nR(); ++i)
+            t.radial_face[i] = g.R().face(i);
+        t.radial_volume.resize(g.nR());
+        for (int i = 0; i < g.nR(); ++i)
+            t.radial_volume[i] = g.R().center(i) * g.R().width(i);
+        t.vertical_width.resize(g.nz());
+        for (int j = 0; j < g.nz(); ++j)
+            t.vertical_width[j] = g.z().width(j);
+        t.vR = vR_.data;
+        t.vZ = vZ_.data;
+        t.vR_stride = vR_.nz() + 2 * Field2D::NG;
+        t.vZ_stride = vZ_.nz() + 2 * Field2D::NG;
+        return t;
+    }
+
 } // namespace cr_advection
 
 namespace cr_diffusion {
@@ -393,6 +437,34 @@ namespace cr_diffusion {
             else
                 advance_plane(plane, rigidity_radial_[k], rigidity_vertical_[k], work);
         }
+    }
+
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = grid_.nR();
+        t.nz = grid_.nz();
+        t.uniform = rigidity_radial_.empty();
+        t.nrigidity = t.uniform ? 1 : static_cast<int>(rigidity_radial_.size());
+        t.active = !((D_ == 0.0 && t.uniform) || half_dt_ == 0.0);
+        t.half_dt = half_dt_;
+        for (int k = 0; k < t.nrigidity; ++k) {
+            const Axis &radial = t.uniform ? radial_ : rigidity_radial_[k];
+            const Axis &vertical = t.uniform ? vertical_ : rigidity_vertical_[k];
+            auto append = [](std::vector<double> &to, const std::vector<double> &from) {
+                to.insert(to.end(), from.begin(), from.end());
+            };
+            append(t.radial_lower, radial.lower);
+            append(t.radial_upper, radial.upper);
+            append(t.radial_a, radial.a);
+            append(t.radial_cp, radial.cp);
+            append(t.radial_inverse_pivot, radial.inverse_pivot);
+            append(t.vertical_lower, vertical.lower);
+            append(t.vertical_upper, vertical.upper);
+            append(t.vertical_a, vertical.a);
+            append(t.vertical_cp, vertical.cp);
+            append(t.vertical_inverse_pivot, vertical.inverse_pivot);
+        }
+        return t;
     }
 
 } // namespace cr_diffusion

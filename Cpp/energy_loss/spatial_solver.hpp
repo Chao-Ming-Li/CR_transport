@@ -40,6 +40,32 @@ namespace cr_advection {
         void advance(Field2D &density);
         void advance(Field3D &density);
 
+        // Plain copies of every grid quantity advance() uses, for other backends
+        // (CUDA). They are the exact doubles advance() forms, so a backend that
+        // repeats its arithmetic reproduces it bit for bit:
+        //   face value: dl = left_spacing[f], dr = right_spacing[f],
+        //     sl = (c-l)/dl, sr = (r-c)/dr, sc = (r-l)/(dl+dr), reconstructed = c + slope*offset[f];
+        //   radial flux = radial_face[i]*vR*value; vertical flux = vZ*value;
+        //   L(n) = 0 - (fr(i+1)-fr(i))/radial_volume[i] - (fz(j+1)-fz(j))/vertical_width[j].
+        // Side arrays are indexed by face f, size n+1 (entry 0 unused); "positive"
+        // is the upwind cell f-1 (velocity >= 0), "negative" the cell f.
+        // Velocities keep the Field2D storage layout, including ghosts.
+        struct Tables {
+            int nR, nz;
+            double dt;
+            Options options;
+            struct Side {
+                std::vector<double> left_spacing, right_spacing, offset; // xc-xl, xr-xc, xf-xc.
+            };
+            Side radial_positive, radial_negative, vertical_positive, vertical_negative;
+            std::vector<double> radial_face;    // R faces, size nR+1.
+            std::vector<double> radial_volume;  // R_center*R_width, size nR.
+            std::vector<double> vertical_width; // z widths, size nz.
+            std::vector<double> vR, vZ;         // Field2D data with ghosts.
+            int vR_stride, vZ_stride;           // Row length (z samples + 2*NG).
+        };
+        Tables tables() const;
+
     private:
         struct Workspace {
             explicit Workspace(const SpatialGrid &grid);
@@ -76,6 +102,19 @@ namespace cr_diffusion {
         Solver(const SpatialGrid &grid, const RgGrid &Rg, const DiffusionModel &model, double dt);
         void advance(Field2D &density);
         void advance(Field3D &density);
+
+        // Plain copies of the cached ADI coefficients, for other backends (CUDA).
+        // Per rigidity bin k: radial arrays [k*nR + i], vertical arrays [k*nz + j].
+        // A uniform-D solver reports nrigidity = 1 and uniform = true.
+        // active is false when advance() returns without touching the density.
+        struct Tables {
+            int nR, nz, nrigidity;
+            bool uniform, active;
+            double half_dt;
+            std::vector<double> radial_lower, radial_upper, radial_a, radial_cp, radial_inverse_pivot;
+            std::vector<double> vertical_lower, vertical_upper, vertical_a, vertical_cp, vertical_inverse_pivot;
+        };
+        Tables tables() const;
 
     private:
         struct Axis {

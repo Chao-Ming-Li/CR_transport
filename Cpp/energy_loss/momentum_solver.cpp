@@ -144,4 +144,23 @@ namespace cr_momentum {
         }
     }
 
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = nR_;
+        t.nz = nz_;
+        t.n = n_;
+        t.dt = dt_;
+        t.lower = lower_boundary_;
+        t.upper_boundary = upper_boundary_;
+        t.has_diffusion = has_diffusion_;
+        t.shifts = shifts_;
+        t.widths = widths_;
+        t.left = diffusion_.left;
+        t.right = diffusion_.right;
+        t.multiplier = diffusion_.multiplier;
+        t.upper = diffusion_.upper;
+        t.inverse_pivot = diffusion_.inverse_pivot;
+        return t;
+    }
+
 } // namespace cr_momentum

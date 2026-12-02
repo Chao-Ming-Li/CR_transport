@@ -133,4 +133,43 @@ namespace cr_nuclear {
         }
     }
 
+    Solver::Tables Solver::tables() const {
+        Tables t;
+        t.nR = nR_;
+        t.nz = nz_;
+        t.nRg = nRg_;
+        t.count = count_;
+        t.dt = dt_;
+        t.order = order_;
+        t.destruction = destruction_;
+        t.decay_rate = decay_;
+        t.gas.resize(static_cast<std::size_t>(nR_) * nz_);
+        for (int i = 0; i < nR_; ++i)
+            for (int j = 0; j < nz_; ++j)
+                t.gas[static_cast<std::size_t>(i) * nz_ + j] = gas_(i, j);
+        // Group by daughter bin, keeping each bin's transfers in list order.
+        t.offsets.assign(static_cast<std::size_t>(count_) * nRg_ + 1, 0);
+        for (int d = 0; d < count_; ++d)
+            for (const Transfer &transfer : transfers_[d])
+                ++t.offsets[d * nRg_ + transfer.daughter_bin + 1];
+        for (std::size_t b = 1; b < t.offsets.size(); ++b)
+            t.offsets[b] += t.offsets[b - 1];
+        const std::size_t total = t.offsets.back();
+        t.parent.resize(total);
+        t.parent_bin.resize(total);
+        t.rate.resize(total);
+        t.decay.resize(total);
+        std::vector<int> next(t.offsets.begin(), t.offsets.end() - 1);
+        for (int d = 0; d < count_; ++d) {
+            for (const Transfer &transfer : transfers_[d]) {
+                const int e = next[d * nRg_ + transfer.daughter_bin]++;
+                t.parent[e] = transfer.parent;
+                t.parent_bin[e] = transfer.parent_bin;
+                t.rate[e] = transfer.rate;
+                t.decay[e] = transfer.decay ? 1 : 0;
+            }
+        }
+        return t;
+    }
+
 } // namespace cr_nuclear

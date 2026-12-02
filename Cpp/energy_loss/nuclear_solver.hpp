@@ -21,6 +21,24 @@ namespace cr_nuclear {
         // in q/yr. Output fields must be separate from density and each other.
         void calculate_terms(const std::vector<Field3D> &density, std::vector<Field3D> &production, std::vector<Field3D> &loss) const;
 
+        // Plain copies of everything advance() uses, for other backends (CUDA).
+        // Transfers into (daughter d, bin l) are entries offsets[d*nRg + l] ..
+        // offsets[d*nRg + l + 1] - 1, in the order advance() adds them:
+        //   source = 0; source += (decay[e] ? 1.0 : gas)*rate[e]*q[parent[e]](parent_bin[e]);
+        //   q = (q + dt*source)/(1.0 + dt*(gas*destruction + decay_rate)).
+        // Species advance in order[]; gas is [i*nz + j]; destruction and
+        // decay_rate are [s*nRg + k].
+        struct Tables {
+            int nR, nz, nRg, count;
+            double dt;
+            std::vector<int> order;
+            std::vector<double> destruction, decay_rate, gas;
+            std::vector<int> offsets, parent, parent_bin;
+            std::vector<double> rate;
+            std::vector<unsigned char> decay;
+        };
+        Tables tables() const;
+
     private:
         struct Transfer {
             int parent; // Position in the selected isotope list.

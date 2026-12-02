@@ -68,15 +68,37 @@
 | # | 状态 | 说明 |
 |---|---|---|
 | C0 | 完成（2026-12-02） | 见下方记录 |
-| C1–C12 | 未开始 | |
+| C1 | 完成（2026-12-02） | 见下方记录 |
+| C2–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C1（2026-12-02）。**
+  - 五个求解器各加一个 `Tables` 结构和 `tables() const`，只读、只复制，不改任何已有成员或计算：
+    - diffusion：与 claude 版相同的 ADI 系数，另加 `active`（等于 `advance()` 直接返回的条件取反）。
+    - advection：每个方向、每个迎风侧（`positive` = 速度 ≥ 0，上游格 f-1；`negative` = 格 f），按面存 `left_spacing = xc-xl`、
+      `right_spacing = xr-xc`、`offset = xf-xc`，用与 `face_value()` 相同的调用和减法算出，所以是同一批 double；
+      另有 `radial_face`、`radial_volume = R_center*R_width`、`vertical_width` 和带 ghost 的速度。GPU 要照 codex 的写法做除法
+      （`(c-l)/dl`、`(r-l)/(dl+dr)`、`/radial_volume`、`/vertical_width`），不能换成乘倒数。
+    - momentum：`shifts[i*nz+j]`、`widths`、CN 系统的 `left/right/multiplier/upper/inverse_pivot`、`has_diffusion` 和两端边界类型。
+    - nuclear：`order`、`destruction`、`decay_rate`、物理格的 `gas`，以及按（子核、子 bin）分组的 CSR 转移表
+      （`parent`、`parent_bin`、`rate`、`decay` 标志），组内保持 `transfers_[d]` 的原始顺序，所以求和顺序与 CPU 相同。
+    - pp：`continuous` 标志、`gas`、`log_width`、`removal`、`loss`，以及按子 bin 的 CSR（`parent`、`coefficient`）。
+  - `test_tables.cpp` 重写，并加进 Makefile 的 `TESTS` 和 `test`。它只用表重建每个算子，按存储位（含 ghost）逐个比较，结果全部逐位相等：
+    - diffusion：刚度相关、均匀和 D = 0 三种。
+    - advection：36 种格式/风场组合。
+    - momentum：两种出流边界、零通量、无 Dpp（纯重映射）、多 bin 位移（|shift| > 1）四种情况。
+    - nuclear：全网络和换序子集，各跑碰撞为主（dt = 1e-6）和衰变明显（dt = 1e5）两种，气体含零格。
+    - pp：连续和离散（临时生成的核表），气体含零格。
+    - pp 连续在 CPU 上逐位相等，因为参考实现调用同一个 `std::log/expm1`；GPU 上仍按计划以 ≤ 1e-12 判定。
+  - 加 `tables()` 后用 MSVC 重新编译（无警告），8 个 CPU 测试全部通过。用新 `cr_solver` 重跑 C0 的 5 个参考配置，
+    33 个 `.bin` 输出与 C0 参考逐字节相同。
 
 - **C0（2026-12-02）。**
   - 分支 `claude/pde-codex` 从 `caaaa00` 新建（无上游），放在 git worktree `CR_transport/cuda/CR_advection_codex`；
     `claude/pde` 仍在 `CR_transport/cuda/CR_advection_claude`，互不影响。
   - 从 `claude/pde`（`a86f2d1`）搬入：`cuda/` 全部文件、`test_cuda.cu`、`main_cuda.cpp`、`compare.py`、`CUDA_PORT.md`、
-    `test_tables.cpp`（C1 改写的模板，暂不在 `TESTS` 里）。Makefile 加回 `cuda`/`test-cuda`/`cr_solver_cuda`/`test_cuda` 目标，
+    `test_tables.cpp`（C1 改写的模板，C0 时不在 `TESTS` 里）。Makefile 加回 `cuda`/`test-cuda`/`cr_solver_cuda`/`test_cuda` 目标，
     `SOURCES` 用 codex 的（含 `pp_solver.cpp`）。这些 CUDA 目标要到 C2 才能重新编译通过：codex 的求解器还没有 `tables()`。
   - caaaa007 文件夹与 `caaaa00` 的源码完全相同；唯一的本地改动是 `model.cfg`：`dt_yr = 40`、`wind_profile = radial_saturating`
     （提交里是 160 和 `z_constant`）。分支上保留提交里的 `model.cfg`，参考运行用文件夹里的设置。
