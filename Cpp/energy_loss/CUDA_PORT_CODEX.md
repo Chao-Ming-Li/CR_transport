@@ -70,9 +70,23 @@
 | C0 | 完成（2026-12-02） | 见下方记录 |
 | C1 | 完成（2026-12-02） | 见下方记录 |
 | C2 | 完成（2026-12-02） | 见下方记录 |
-| C3–C12 | 未开始 | |
+| C3 | 完成（2026-12-02） | 见下方记录 |
+| C4–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C3（2026-12-02）。**
+  - `source_kernel` 在 profile 为 0（+0.0 或 -0.0）时直接返回，与 codex `main.cpp` 只遍历 `profile != 0.0` 格点的循环一致；
+    其余算术不变（主机先算 `dt*source_rate*w[s]`，设备 `__dadd_rn(q, __dmul_rn(factor, profile))`）。
+  - `test_cuda.cu` 开始按步重建：保留第 2 步的设备查询、错误处理、`DeviceBuffer`/`DeviceState` 往返和 FP64 检查
+    （表的上传改由 `test_cuda_tables.cu` 负责），加 C3 的源注入测试；第 4–9 步的旧测试暂时去掉，
+    在 C4–C9 以 `claude/pde` 上的版本为模板逐个改写加回。Makefile 新增 `CUDA_PORTED_SOURCES/HEADERS`，
+    `test_cuda` 只链接已移植的 kernel（目前只有 `kernels_source.cu`），`make cuda`/`make test-cuda` 构建并运行两个测试。
+  - 源注入测试：初始密度在物理格点里有 +0.0、-0.0 和普通值（ghost 也填了值），CPU 参考照抄 codex 的稀疏列表循环，1 步和 20 步后比较：
+    - 小网格 thin_disk（972 格里 315 个非零）和 gaussian（全部非零）；codex 尺寸网格（140 × 200 × 60）上 snr（带 1e5 GV 截断，10 个物种）、
+      pulsar、thin_disk。
+    - 所有情况 GPU 与 CPU 逐位相同、ghost 不变。对照：若按旧的稠密方式注入，有零格点的情况下会有 657 到 533 万个格点逐位不同
+      （-0.0 变成 +0.0）；全非零的 gaussian 两种方式相同。测试把这两点都作为检查项。
 
 - **C2（2026-12-02）。**
   - `cuda/device_tables.cuh` 按 C1 的表重写，每个 `Device*Tables` 多一个 `download()`，从设备数组重建主机端 `Tables`：

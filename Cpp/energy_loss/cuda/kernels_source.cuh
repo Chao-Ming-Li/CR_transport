@@ -1,7 +1,9 @@
 #pragma once
-// Continuous source injection on the device (CUDA_PORT.md step 3).
-// CPU reference (main.cpp, once per step and species, physical cells only):
-//   density[s](k, i, j) += dt * source_rate * source_weights[s] * source_profile(k, i, j);
+// Continuous source injection on the device (CUDA_PORT.md step 3, CUDA_PORT_CODEX.md step C3).
+// CPU reference (codex main.cpp, once per step and species, only the physical
+// cells whose profile is nonzero, listed once before the time loop):
+//   if (profile != 0.0) density[s](k, i, j) += dt * source_rate * source_weights[s] * profile;
+// Skipping matters bitwise: adding 0.0 would turn a -0.0 density into +0.0.
 // The per-species factor (dt * source_rate) * source_weights[s] is formed on the
 // host with the same association, so the device adds factor[s] * profile with
 // one rounded multiply and one rounded add. FMA contraction is disabled
@@ -47,7 +49,8 @@ namespace cr_cuda {
         DeviceBuffer<double> factor_;
     };
 
-    // One thread per physical cell (s, k, i, j), j fastest. Ghost cells untouched.
+    // One thread per physical cell (s, k, i, j), j fastest. Cells with a zero
+    // profile (+0.0 or -0.0) and all ghost cells are left untouched.
     void launch_source(StateView state, SourceView source, cudaStream_t stream = nullptr);
 
 } // namespace cr_cuda

@@ -15,8 +15,10 @@ namespace cr_cuda {
             const int s = static_cast<int>(sk / v.nrigidity);
             const int k = static_cast<int>(sk - static_cast<std::size_t>(s) * v.nrigidity);
             const std::size_t cell = k * v.plane + static_cast<std::size_t>(i + DeviceState::NG) * v.row + (j + DeviceState::NG);
+            const double profile = src.profile[cell];
+            if (profile == 0.0) return; // codex main.cpp injects only nonzero profile cells.
             double &q = v.q[s * v.species_stride + cell];
-            q = __dadd_rn(q, __dmul_rn(src.factor[s], src.profile[cell]));
+            q = __dadd_rn(q, __dmul_rn(src.factor[s], profile));
         }
 
     } // namespace
