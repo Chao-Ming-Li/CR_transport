@@ -5,9 +5,11 @@
 // round trips, FP64 bit-exactness. Table uploads: test_cuda_tables.cu (C2).
 // C3: sparse source injection. C4: CN-ADI diffusion (codex grids, z tile sizes).
 // C5: advection (codex division form, both directions always, five wind profiles).
+// C6: momentum (log-rigidity PLM remap, Strang split around CN diffusion).
 #include "cuda/cuda_check.cuh"
 #include "cuda/device_state.cuh"
 #include "cuda/kernels_advection.cuh"
+#include "cuda/kernels_momentum.cuh"
 #include "cuda/kernels_diffusion.cuh"
 #include "cuda/kernels_source.cuh"
 
@@ -586,6 +588,132 @@ namespace {
         }
     }
 
+    // Smallest and largest per-cell rigidity shift (in bins) of a momentum solver.
+    std::pair<double, double> shift_range(const cr_momentum::Solver &solver) {
+        const auto t = solver.tables();
+        const auto [lo, hi] = std::minmax_element(t.shifts.begin(), t.shifts.end());
+        return {*lo, *hi};
+    }
+
+    // C6: momentum, GPU vs cr_momentum::Solver::advance(Field3D&) per species.
+    void test_momentum_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        using cr_momentum::Boundary;
+        using cr_momentum::Solver;
+        {
+            const SpatialGrid &grid = small;
+            // Nonuniform divergence of both signs: compression and expansion, a different shift per cell.
+            Field2D vr(grid, Field2D::Location::RadialFace), vz(grid, Field2D::Location::VerticalFace);
+            for (int i = 1; i <= grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j) vr(i, j) = 0.1 * std::cos(i + j);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 1; j <= grid.nz(); ++j) vz(i, j) = 0.1 * std::sin(i - j);
+            Field2D vr0(grid, Field2D::Location::RadialFace), vz0(grid, Field2D::Location::VerticalFace);
+            const cr_diffusion::DiffusionModel model(0.02, 0.33, 3e3), no_reacceleration(0.02, 0.33, 0.0);
+            const std::vector<Field3D> initial = signed_zero_initial(grid, small_Rg, 3);
+
+            struct Case {
+                const char *label;
+                const Field2D &vr, &vz;
+                const cr_diffusion::DiffusionModel &model;
+                double dt;
+                Boundary lower, upper;
+            };
+            const Case cases[] = {
+                {"outflow/outflow", vr, vz, model, 0.01, Boundary::Outflow, Boundary::Outflow},
+                {"zero-flux/zero-flux", vr, vz, model, 0.01, Boundary::ZeroFlux, Boundary::ZeroFlux},
+                {"outflow/zero-flux", vr, vz, model, 0.01, Boundary::Outflow, Boundary::ZeroFlux},
+                {"zero-flux/outflow", vr, vz, model, 0.01, Boundary::ZeroFlux, Boundary::Outflow},
+                {"remap only (vA = 0)", vr, vz, no_reacceleration, 0.01, Boundary::Outflow, Boundary::Outflow},
+                {"CN only (no wind)", vr0, vz0, model, 0.01, Boundary::Outflow, Boundary::Outflow},
+                {"no wind, vA = 0 (identity)", vr0, vz0, no_reacceleration, 0.01, Boundary::Outflow, Boundary::Outflow},
+                {"multi-bin shifts, outflow/outflow", vr, vz, model, 30.0, Boundary::Outflow, Boundary::Outflow},
+                {"multi-bin shifts, zero-flux/zero-flux", vr, vz, model, 30.0, Boundary::ZeroFlux, Boundary::ZeroFlux},
+                {"multi-bin remap only, zero-flux/outflow", vr, vz, no_reacceleration, 30.0, Boundary::ZeroFlux, Boundary::Outflow},
+                {"shifts clamped to +-n, zero-flux/zero-flux", vr, vz, model, 1e3, Boundary::ZeroFlux, Boundary::ZeroFlux},
+                {"shifts clamped to +-n, outflow/zero-flux", vr, vz, no_reacceleration, 1e3, Boundary::Outflow, Boundary::ZeroFlux},
+            };
+            for (const Case &c : cases) {
+                Solver cpu(grid, small_Rg, c.vr, c.vz, c.model, c.dt, c.lower, c.upper);
+                DeviceMomentum gpu(cpu.tables());
+                const auto [lo, hi] = shift_range(cpu);
+                if (c.dt == 30.0) check(lo < -1.0 && hi > 1.0, "momentum shifts beyond one bin, both signs");
+                if (c.dt == 1e3) check(lo < -small_Rg.size() && hi > small_Rg.size(), "momentum shifts beyond the grid");
+                compare_steps(initial, [&](Field3D &q) { cpu.advance(q); }, [&](StateView v) { gpu.apply(v); }, 20,
+                              std::string("momentum test grid, ") + c.label);
+                std::printf("    shifts %+.3g .. %+.3g bins, rigidity diffusion %s\n", lo, hi, gpu.view().has_diffusion ? "on" : "off");
+            }
+
+            // Zero-flux boundaries conserve sum_k q_k * width_k in every spatial cell.
+            {
+                DeviceMomentum gpu(Solver(grid, small_Rg, vr, vz, model, 30.0, Boundary::ZeroFlux, Boundary::ZeroFlux).tables());
+                const std::vector<Field3D> q = smooth_initial(grid, small_Rg, 3);
+                DeviceState state(3, q.front());
+                state.upload(q);
+                for (int step = 0; step < 20; ++step) gpu.apply(state.view());
+                std::vector<Field3D> back = q;
+                state.download(back);
+                double worst = 0.0;
+                for (int s = 0; s < 3; ++s)
+                    for (int i = 0; i < grid.nR(); ++i)
+                        for (int j = 0; j < grid.nz(); ++j) {
+                            double before = 0.0, after = 0.0;
+                            for (int k = 0; k < small_Rg.size(); ++k) {
+                                before += q[s](k, i, j) * small_Rg.width(k);
+                                after += back[s](k, i, j) * small_Rg.width(k);
+                            }
+                            worst = std::max(worst, std::abs(after - before) / std::abs(before));
+                        }
+                check(worst <= 1e-13, "momentum zero-flux conserves particle number to 1e-13");
+                std::printf("  momentum zero-flux particle number, multi-bin shifts, 20 steps: worst relative change %.2e per cell\n", worst);
+            }
+            // A state with a different rigidity count is rejected.
+            {
+                DeviceMomentum gpu(Solver(grid, small_Rg, vr, vz, model, 0.01).tables());
+                DeviceState other(1, Field3D(grid, RgGrid::logarithmic(small_Rg.size() + 2, 1.0, 1e3)));
+                bool thrown = false;
+                try { gpu.apply(other.view()); } catch (const std::invalid_argument &) { thrown = true; }
+                check(thrown, "momentum rejects a state with a different rigidity count");
+            }
+        }
+
+        // The codex grid as in main.cpp: model.cfg D0, delta, vA = 30 km/s, outflow at both
+        // rigidity ends, dt = 160 yr x momentum_interval 180 = 28800 yr, two wind profiles.
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        const auto model = codex_diffusion_model();
+        for (const char *profile : {"z_constant", "radial_saturating"}) {
+            Field2D wR(grid, Field2D::Location::RadialFace), wZ(grid, Field2D::Location::VerticalFace);
+            initialize_wind_velocity(wR, wZ, grid, 100.0, profile, 0.5, 5.0);
+            Solver cpu(grid, Rg, wR, wZ, model, 28800.0, Boundary::Outflow, Boundary::Outflow);
+            DeviceMomentum gpu(cpu.tables());
+            const bool network = std::string(profile) == "z_constant";
+            compare_steps(signed_zero_initial(grid, Rg, network ? 10 : 1), [&](Field3D &q) { cpu.advance(q); },
+                          [&](StateView v) { gpu.apply(v); }, 10, std::string("momentum codex grid, ") + profile + ", dt 28800 yr");
+            const auto [lo, hi] = shift_range(cpu);
+            std::printf("    shifts %+.3g .. %+.3g bins\n", lo, hi);
+
+            // Timing.
+            if (network)
+                for (int species : {1, 10}) {
+                    DeviceState state(species, Field3D(grid, Rg));
+                    state.upload(smooth_initial(grid, Rg, species));
+                    gpu.apply(state.view()); // warm-up, allocates
+                    cudaEvent_t start, stop;
+                    CUDA_CHECK(cudaEventCreate(&start));
+                    CUDA_CHECK(cudaEventCreate(&stop));
+                    CUDA_CHECK(cudaEventRecord(start));
+                    for (int n = 0; n < 20; ++n) gpu.apply(state.view());
+                    CUDA_CHECK(cudaEventRecord(stop));
+                    CUDA_CHECK(cudaEventSynchronize(stop));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+                    CUDA_CHECK(cudaEventDestroy(start));
+                    CUDA_CHECK(cudaEventDestroy(stop));
+                    std::printf("  momentum codex grid, %2d species: %.3f ms per momentum step\n", species, ms / 20);
+                }
+        }
+    }
+
 } // namespace
 
 int main() {
@@ -618,6 +746,9 @@ int main() {
 
         test_advection_all(small, small_Rg);
         std::puts("CUDA step C5: advection (54 scheme/wind cases, five codex wind profiles) bitwise equal to the CPU.");
+
+        test_momentum_all(small, small_Rg);
+        std::puts("CUDA step C6: momentum (remap + CN, every boundary, multi-bin and clamped shifts) bitwise equal to the CPU.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

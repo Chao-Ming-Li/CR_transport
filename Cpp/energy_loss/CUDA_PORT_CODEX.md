@@ -73,9 +73,27 @@
 | C3 | 完成（2026-12-02） | 见下方记录 |
 | C4 | 完成（2026-12-02） | 见下方记录 |
 | C5 | 完成（2026-12-02） | 见下方记录 |
-| C6–C12 | 未开始 | |
+| C6 | 完成（2026-12-02） | 见下方记录 |
+| C7–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C6（2026-12-02）。**
+  - 动量 kernel 重写（`cuda/kernels_momentum.cu`）：每个空间格点 (s, i, j) 一个线程，j 最快（合并访存），完全照 codex `Solver::advance` 的顺序：
+    无刚度扩散时 `remap(shift)`；否则 `remap(shift/2)` → CN → `remap(shift/2)`。
+    - remap：clamp 到 ±n、`floor` 取整、bin 质量 `q*width` 写到 scratch 行、q 清零，按 CPU 的 k 循环顺序向 dest、dest+1 沉积
+      （Outflow 端丢弃、否则 clamp 到端点 bin），所以每个 q 累加的项和顺序都与 CPU 相同；Van Leer 斜率 `2*(left/(left+right))*right`。
+    - CN：右端项（共享面通量 `left*q[k-1] + right*q[k]`）和前代在同一次上行扫描完成（值和运算顺序与 CPU 先建右端项、再前代相同），
+      消元后的值存 scratch，下行回代写回 q。
+    - scratch 与状态同布局（按 k 跨一个平面），由 `DeviceMomentum` 持有；新增 `prepare()` 供 graph 捕获前分配。`apply()` 不再是 const。
+  - 测试（全部 0 个格点逐位不同，ghost 不动）：
+    - 小网格、3 个物种、初始含 ±0、各 20 步：4 种边界组合；只有 remap（vA = 0）；只有 CN（无风，shift = -0）；无风且 vA = 0；
+      多 bin 位移（-15 到 +17.6 个 bin，两种方向）在 outflow/outflow、zero-flux/zero-flux、只有 remap 的 zero-flux/outflow；
+      超出网格的位移（-499 到 +585，clamp 到 ±n）两种。
+    - ZeroFlux 两端时每格粒子数守恒（多 bin 位移 20 步，最大相对变化 8.5e-15）；拒绝刚度 bin 数不同的状态。
+    - codex 网格、model.cfg 的 D0/δ/vA、两端 Outflow、dt = 28800 yr（160 yr × momentum_interval 180）：
+      z_constant 风 10 个物种（位移 -0.21 到 0）、radial_saturating 风 1 个物种，各 10 步。
+  - A2000 上 codex 网格每个动量步：1 个物种 4.1 ms，10 个物种 17.2 ms（momentum_interval = 180，摊到每个基本步不到 0.1 ms）。
 
 - **C5（2026-12-02）。**
   - 对流 kernel 改成 codex 的算术：PLM 斜率 `(c-l)/dl`、`(r-c)/dr`、`(r-l)/(dl+dr)`（`dl+dr` 在 kernel 里相加），
