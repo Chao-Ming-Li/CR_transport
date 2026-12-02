@@ -1,5 +1,6 @@
 #pragma once
-// Nuclear reactions on the device (CUDA_PORT.md step 7). Reproduces
+// Nuclear reactions on the device (CUDA_PORT.md step 7; codex physics with Be10
+// decay, CUDA_PORT_CODEX.md C7). Reproduces
 // cr_nuclear::Solver::advance(std::vector<Field3D> &) for all species at once,
 // from the solver's exported tables (Solver::Tables, CSR transfers).
 //
@@ -8,9 +9,11 @@
 // solver's parent-to-daughter order; the bins of one species are independent (a
 // species is never its own parent) and are spread over the lanes; the block
 // synchronizes after each species, so parents of the same cell are already updated
-// when a daughter reads them, as on the CPU. For daughter bin k:
-//   production = sum over CSR entries e of rate_e * q[parent_e](parent_bin_e)   (CPU order)
-//   q = (q + (dt * gas) * production) / (1 + (dt * destruction) * gas)
+// when a daughter reads them, as on the CPU (the order puts Be10 before B10, so the
+// decay parent is already updated too). For daughter bin k:
+//   source = sum over CSR entries e of ((decay_e ? 1 : gas) * rate_e) * q[parent_e](parent_bin_e)
+//            (starting from 0.0, in the CPU's transfer-list order)
+//   q = (q + dt * source) / (1 + dt * (gas * destruction + decay_rate))
 // No per-thread arrays; every operation is rounded separately (no FMA).
 // Physical cells only: ghosts are untouched, as on the CPU. dt = 0 does nothing.
 

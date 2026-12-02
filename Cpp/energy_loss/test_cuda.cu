@@ -6,10 +6,12 @@
 // C3: sparse source injection. C4: CN-ADI diffusion (codex grids, z tile sizes).
 // C5: advection (codex division form, both directions always, five wind profiles).
 // C6: momentum (log-rigidity PLM remap, Strang split around CN diffusion).
+// C7: nuclear reactions (Be10 decay, codex operation order).
 #include "cuda/cuda_check.cuh"
 #include "cuda/device_state.cuh"
 #include "cuda/kernels_advection.cuh"
 #include "cuda/kernels_momentum.cuh"
+#include "cuda/kernels_nuclear.cuh"
 #include "cuda/kernels_diffusion.cuh"
 #include "cuda/kernels_source.cuh"
 
@@ -714,6 +716,114 @@ namespace {
         }
     }
 
+    // C7: nuclear reactions, GPU vs cr_nuclear::Solver::advance(std::vector<Field3D>&).
+    void test_nuclear_all(const SpatialGrid &small, const RgGrid &small_Rg) {
+        using cross_section::Isotope;
+        using cr_nuclear::Solver;
+        const std::vector<Isotope> network = {Isotope::O16, Isotope::N15, Isotope::N14, Isotope::C13, Isotope::C12,
+                                              Isotope::B11, Isotope::B10, Isotope::Be10, Isotope::Be9, Isotope::Be7};
+        {
+            const SpatialGrid &grid = small;
+            // Nonuniform gas with gas-free cells, where only Be10 decay acts.
+            Field2D gas(grid);
+            for (int i = 0; i < grid.nR(); ++i)
+                for (int j = 0; j < grid.nz(); ++j) gas(i, j) = (i + j) % 5 == 0 ? 0.0 : 1e6 * (1.0 + 0.3 * std::cos(i * j));
+
+            struct Case {
+                const char *label;
+                std::vector<Isotope> isotopes;
+                double helium;
+            };
+            const Case cases[] = {
+                {"full network", network, 1.0},
+                {"network, He x1.4", network, 1.4},
+                {"reordered subset with Be10, B10", {Isotope::B10, Isotope::C12, Isotope::Be10, Isotope::Be7, Isotope::O16}, 1.0},
+                {"reversed network", {network.rbegin(), network.rend()}, 1.0},
+                {"B10 + Be10 (decay transfer)", {Isotope::B10, Isotope::Be10}, 1.0},
+                {"Be10 alone (decay and loss)", {Isotope::Be10}, 1.0},
+                {"C12 alone (loss only)", {Isotope::C12}, 1.0},
+            };
+            // dt 1e-6 yr: collisions dominate (Gamma*dt ~ 0.3 in gas); 1e5 yr: Be10 decay matters (Gamma*dt ~ 0.05)
+            // and collisions are very stiff.
+            for (const double dt : {1e-6, 1e5})
+                for (const Case &c : cases) {
+                    Solver cpu(grid, small_Rg, gas, c.isotopes, dt, c.helium);
+                    const Solver::Tables t = cpu.tables();
+                    const auto decays = std::count(t.decay.begin(), t.decay.end(), 1);
+                    const bool be10 = std::find(c.isotopes.begin(), c.isotopes.end(), Isotope::Be10) != c.isotopes.end();
+                    const bool b10 = std::find(c.isotopes.begin(), c.isotopes.end(), Isotope::B10) != c.isotopes.end();
+                    check((decays > 0) == (be10 && b10), "nuclear decay transfers present exactly with Be10 and B10");
+                    if (be10) check(std::any_of(t.decay_rate.begin(), t.decay_rate.end(), [](double x) { return x > 0.0; }), "Be10 decay rate");
+                    if (be10 && b10) {
+                        int position_be10 = -1, position_b10 = -1;
+                        for (int n = 0; n < t.count; ++n) {
+                            if (c.isotopes[t.order[n]] == Isotope::Be10) position_be10 = n;
+                            if (c.isotopes[t.order[n]] == Isotope::B10) position_b10 = n;
+                        }
+                        check(position_be10 < position_b10, "Be10 is updated before B10");
+                    }
+                    const DeviceNuclear gpu(t);
+                    compare_network_steps(signed_zero_initial(grid, small_Rg, t.count), [&](std::vector<Field3D> &q) { cpu.advance(q); },
+                                          [&](StateView v) { gpu.apply(v); }, 20,
+                                          std::string("nuclear test grid, dt ") + (dt < 1.0 ? "1e-6" : "1e5") + ", " + c.label +
+                                              " (" + std::to_string(t.rate.size()) + " transfers, " + std::to_string(decays) + " decay)");
+                }
+
+            // dt = 0: the CPU returns without touching the density.
+            {
+                const DeviceNuclear zero(Solver(grid, small_Rg, gas, network, 0.0, 1.0).tables());
+                std::vector<Field3D> q = smooth_initial(grid, small_Rg, 10), back = q;
+                DeviceState state(10, q.front());
+                state.upload(q);
+                zero.apply(state.view());
+                state.download(back);
+                for (int s = 0; s < 10; ++s) check(bitwise_equal(q[s], back[s]), "nuclear with dt = 0 leaves the state untouched");
+            }
+            // A state with a different species or rigidity count is rejected.
+            {
+                const DeviceNuclear gpu(Solver(grid, small_Rg, gas, network, 1e-6, 1.0).tables());
+                for (int variant = 0; variant < 2; ++variant) {
+                    DeviceState other(variant ? 10 : 9, Field3D(grid, variant ? RgGrid::logarithmic(small_Rg.size() + 2, 1.0, 1e3) : small_Rg));
+                    bool thrown = false;
+                    try { gpu.apply(other.view()); } catch (const std::invalid_argument &) { thrown = true; }
+                    check(thrown, "nuclear rejects a state of a different shape");
+                }
+            }
+        }
+
+        // The codex grid with the full network at the model.cfg dt (160 yr): uniform
+        // nH = 0.001 cm^-3 (model.cfg), and McMillan gas with the CGM and the local bubble.
+        const SpatialGrid grid = codex_grid();
+        const RgGrid Rg = codex_Rg();
+        for (int profile = 0; profile < 2; ++profile) {
+            Field2D gas(grid);
+            if (profile == 0) initialize_gas(gas, 0.001, grid, "uniform", false, false);
+            else initialize_gas(gas, 1.0, grid, "McMillan", true, true);
+            Solver cpu(grid, Rg, gas, network, 160.0, 1.0);
+            const DeviceNuclear gpu(cpu.tables());
+            compare_network_steps(signed_zero_initial(grid, Rg, 10), [&](std::vector<Field3D> &q) { cpu.advance(q); },
+                                  [&](StateView v) { gpu.apply(v); }, 10,
+                                  std::string("nuclear codex grid, network, ") + (profile ? "McMillan + CGM + bubble" : "uniform gas"));
+            if (profile == 0) {
+                DeviceState state(10, Field3D(grid, Rg));
+                state.upload(smooth_initial(grid, Rg, 10));
+                gpu.apply(state.view()); // warm-up
+                cudaEvent_t start, stop;
+                CUDA_CHECK(cudaEventCreate(&start));
+                CUDA_CHECK(cudaEventCreate(&stop));
+                CUDA_CHECK(cudaEventRecord(start));
+                for (int n = 0; n < 20; ++n) gpu.apply(state.view());
+                CUDA_CHECK(cudaEventRecord(stop));
+                CUDA_CHECK(cudaEventSynchronize(stop));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+                CUDA_CHECK(cudaEventDestroy(start));
+                CUDA_CHECK(cudaEventDestroy(stop));
+                std::printf("  nuclear codex grid, 10 species: %.3f ms per step\n", ms / 20);
+            }
+        }
+    }
+
 } // namespace
 
 int main() {
@@ -749,6 +859,9 @@ int main() {
 
         test_momentum_all(small, small_Rg);
         std::puts("CUDA step C6: momentum (remap + CN, every boundary, multi-bin and clamped shifts) bitwise equal to the CPU.");
+
+        test_nuclear_all(small, small_Rg);
+        std::puts("CUDA step C7: nuclear reactions (Be10 decay, codex order, gas profiles) bitwise equal to the CPU.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

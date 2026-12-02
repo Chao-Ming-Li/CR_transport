@@ -1,4 +1,4 @@
-// Nuclear reaction kernel (CUDA_PORT.md steps 7 and 9). See kernels_nuclear.cuh.
+// Nuclear reaction kernel (CUDA_PORT.md steps 7 and 9, CUDA_PORT_CODEX.md C7). See kernels_nuclear.cuh.
 #include "kernels_nuclear.cuh"
 
 #include <stdexcept>
@@ -32,21 +32,25 @@ namespace cr_cuda {
         // read only other species (a species is never its own parent; DeviceNuclear
         // checks it), so the bins of a species are independent. The block synchronizes
         // after each species, so a daughter reads its parents of the same cell already
-        // updated, as the CPU does. The arithmetic per bin is that of
-        // cr_nuclear::Solver::advance, in the same order.
+        // updated, as the CPU does. The arithmetic per bin is that of codex
+        // cr_nuclear::Solver::advance, in the same order:
+        //   source += (decay ? 1.0 : gas) * rate * parent;
+        //   q = (q + dt * source) / (1.0 + dt * (gas * destruction + decay_rate)).
         template <class Cell>
         __device__ void react(const Cell &q, const NuclearView &t, double gas, bool active) {
-            const double dt = t.dt, dt_gas = __dmul_rn(dt, gas);
+            const double dt = t.dt;
             for (int n = 0; n < t.count; ++n) {
                 const int s = t.order[n];
                 for (int k = threadIdx.y; active && k < t.nRg; k += blockDim.y) {
                     const int b = s * t.nRg + k;
-                    double production = 0.0;
-                    for (int e = t.offsets[b]; e < t.offsets[b + 1]; ++e)
-                        production = __dadd_rn(production, __dmul_rn(t.rate[e], q(t.parent[e], t.parent_bin[e])));
-                    const double dt_destruction = __dmul_rn(dt, t.destruction[b]);
+                    double source = 0.0;
+                    for (int e = t.offsets[b]; e < t.offsets[b + 1]; ++e) {
+                        const double factor = t.decay[e] ? 1.0 : gas;
+                        source = __dadd_rn(source, __dmul_rn(__dmul_rn(factor, t.rate[e]), q(t.parent[e], t.parent_bin[e])));
+                    }
+                    const double rate = __dadd_rn(__dmul_rn(gas, t.destruction[b]), t.decay_rate[b]);
                     double &x = q(s, k);
-                    x = __ddiv_rn(__dadd_rn(x, __dmul_rn(dt_gas, production)), __dadd_rn(1.0, __dmul_rn(dt_destruction, gas)));
+                    x = __ddiv_rn(__dadd_rn(x, __dmul_rn(dt, source)), __dadd_rn(1.0, __dmul_rn(dt, rate)));
                 }
                 __syncthreads(); // inactive threads too: every thread reaches every barrier
             }
