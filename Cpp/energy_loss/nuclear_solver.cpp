@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -102,7 +103,36 @@ namespace cr_nuclear {
         }
     }
 
-    void Solver::advance(std::vector<Field3D> &density) {
+    void Solver::advance(std::vector<Field3D> &density) { advance(density, nullptr); }
+
+    void Solver::advance_recording(std::vector<Field3D> &density, std::vector<Field3D> &production) {
+        if (production.size() != density.size())
+            throw std::invalid_argument("Nuclear production needs one field per species");
+        advance(density, &production);
+    }
+
+    void Solver::advance_frozen(std::vector<Field3D> &density, const std::vector<Field3D> &production) const {
+        if (production.size() != density.size())
+            throw std::invalid_argument("Nuclear production needs one field per species");
+        if (dt_ == 0.0)
+            return;
+#ifdef _OPENMP
+        const int threads = std::min(omp_get_max_threads(), nR_);
+        #pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1)
+#endif
+        for (int i = 0; i < nR_; ++i) {
+            for (const int s : order_) {
+                for (int k = 0; k < nRg_; ++k) {
+                    for (int j = 0; j < nz_; ++j) {
+                        const double rate = gas_(i, j) * destruction_[s * nRg_ + k] + decay_[s * nRg_ + k];
+                        density[s](k, i, j) = (density[s](k, i, j) + dt_ * production[s](k, i, j)) / (1.0 + dt_ * rate);
+                    }
+                }
+            }
+        }
+    }
+
+    void Solver::advance(std::vector<Field3D> &density, std::vector<Field3D> *production) {
         if (dt_ == 0.0)
             return;
         // Each radial row advances its complete parent-to-daughter chain.
@@ -113,20 +143,21 @@ namespace cr_nuclear {
 #endif
         for (int i = 0; i < nR_; ++i) {
             for (const int s : order_) {
+                Field3D &source = production ? (*production)[s] : source_;
                 for (int k = 0; k < nRg_; ++k) {
                     for (int j = 0; j < nz_; ++j) {
-                        source_(k, i, j) = 0.0;
+                        source(k, i, j) = 0.0;
                     }
                 }
                 for (const Transfer &transfer : transfers_[s]) {
                     for (int j = 0; j < nz_; ++j) {
-                        source_(transfer.daughter_bin, i, j) += (transfer.decay ? 1.0 : gas_(i, j)) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
+                        source(transfer.daughter_bin, i, j) += (transfer.decay ? 1.0 : gas_(i, j)) * transfer.rate * density[transfer.parent](transfer.parent_bin, i, j);
                     }
                 }
                 for (int k = 0; k < nRg_; ++k) {
                     for (int j = 0; j < nz_; ++j) {
                         const double rate = gas_(i, j) * destruction_[s * nRg_ + k] + decay_[s * nRg_ + k];
-                        density[s](k, i, j) = (density[s](k, i, j) + dt_ * source_(k, i, j)) / (1.0 + dt_ * rate);
+                        density[s](k, i, j) = (density[s](k, i, j) + dt_ * source(k, i, j)) / (1.0 + dt_ * rate);
                     }
                 }
             }

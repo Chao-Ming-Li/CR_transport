@@ -1,4 +1,4 @@
-// Nuclear reaction kernel (CUDA_PORT.md steps 7 and 9, CUDA_PORT_CODEX.md C7 and C11). See kernels_nuclear.cuh.
+// Nuclear reaction kernel (CUDA_PORT.md steps 7 and 9, CUDA_PORT_CODEX.md C7, C11 and C14). See kernels_nuclear.cuh.
 #include "kernels_nuclear.cuh"
 #include "fast_divide.cuh"
 
@@ -66,8 +66,10 @@ namespace cr_cuda {
         //   source += (decay ? 1.0 : gas) * rate * parent;
         //   q = (q + dt * source) / (1.0 + dt * (gas * destruction + decay_rate)).
         // Classes: (decay ? 1.0 : gas) * rate and the denominator come from the class tables.
-        template <bool Classes, class Cell>
-        __device__ void react(const Cell &q, const NuclearView &t, const NuclearPrecomputed &p, int r, int cells, bool active) {
+        // Record: the source of every bin is also stored in record(s, k).
+        template <bool Classes, bool Record, class Cell>
+        __device__ void react(const Cell &q, const NuclearView &t, const NuclearPrecomputed &p, int r, int cells, bool active,
+                              const GlobalCell &record) {
             const double dt = t.dt;
             const int bins = t.count * t.nRg;
             const double gas = !Classes && active ? t.gas[r] : 0.0;
@@ -83,6 +85,7 @@ namespace cr_cuda {
                         source = __dadd_rn(source, __dmul_rn(factor_rate, q(t.parent[e], t.parent_bin[e])));
                     }
                     const std::size_t index = Classes ? static_cast<std::size_t>(c) * bins + b : static_cast<std::size_t>(b) * cells + r;
+                    if constexpr (Record) record(s, k) = source;
                     double &x = q(s, k);
                     x = divide(__dadd_rn(x, __dmul_rn(dt, source)), p.denominator[index], p.reciprocal[index]);
                 }
@@ -96,19 +99,23 @@ namespace cr_cuda {
         }
 
         // Block = blockDim.x adjacent cells x blockDim.y lanes, state read in place.
-        template <bool Classes>
-        __global__ void nuclear_global(StateView v, NuclearView t, NuclearPrecomputed p, int cells) {
+        __device__ __forceinline__ GlobalCell record_cell(const StateView &v, double *production, int r, bool active) {
+            return {production ? production + (active ? cell_offset(v, r) : 0) : nullptr, v.species_stride, v.plane};
+        }
+
+        template <bool Classes, bool Record>
+        __global__ void nuclear_global(StateView v, NuclearView t, NuclearPrecomputed p, int cells, double *production) {
             const int r = blockIdx.x * blockDim.x + threadIdx.x; // i*nz + j
             const bool active = r < cells;
             const GlobalCell q{v.q + (active ? cell_offset(v, r) : 0), v.species_stride, v.plane};
-            react<Classes>(q, t, p, r, cells, active);
+            react<Classes, Record>(q, t, p, r, cells, active, record_cell(v, production, r, active));
         }
 
         // Step 9: the block's cells (all species and bins) are copied to shared memory,
         // updated there, and written back once: each parent value is read ~ten times
         // per daughter species, which otherwise goes to global memory.
-        template <bool Classes>
-        __global__ void nuclear_shared(StateView v, NuclearView t, NuclearPrecomputed p, int cells) {
+        template <bool Classes, bool Record>
+        __global__ void nuclear_shared(StateView v, NuclearView t, NuclearPrecomputed p, int cells, double *production) {
             extern __shared__ double tile[];
             const int C = blockDim.x, first = blockIdx.x * C;
             const int threads = C * blockDim.y, tid = threadIdx.y * C + threadIdx.x;
@@ -120,15 +127,32 @@ namespace cr_cuda {
             __syncthreads();
             const int r = first + threadIdx.x;
             const bool active = r < cells;
-            react<Classes>(SharedCell{tile + threadIdx.x, t.nRg, C}, t, p, r, cells, active);
+            react<Classes, Record>(SharedCell{tile + threadIdx.x, t.nRg, C}, t, p, r, cells, active,
+                                   record_cell(v, production, r, active));
             for (int idx = tid; idx < values; idx += threads) {
                 const int c = idx % C, sk = idx / C;
                 if (first + c < cells) v.q[static_cast<std::size_t>(sk) * v.plane + cell_offset(v, first + c)] = tile[idx];
             }
         }
 
+        // C14: one step with the stored production, every (cell, bin) independent.
         template <bool Classes>
-        void launch(StateView state, const NuclearView &t, const NuclearPrecomputed &p, cudaStream_t stream) {
+        __global__ void nuclear_frozen(StateView v, NuclearView t, NuclearPrecomputed p, int cells, const double *production) {
+            const int r = blockIdx.x * blockDim.x + threadIdx.x;
+            if (r >= cells) return;
+            const int bins = t.count * t.nRg;
+            const std::size_t offset = cell_offset(v, r);
+            const int c = Classes ? p.gas_class[r] : 0;
+            for (int b = blockIdx.y; b < bins; b += gridDim.y) {
+                const int s = b / t.nRg, k = b - s * t.nRg;
+                const std::size_t at = static_cast<std::size_t>(s) * v.species_stride + static_cast<std::size_t>(k) * v.plane + offset;
+                const std::size_t index = Classes ? static_cast<std::size_t>(c) * bins + b : static_cast<std::size_t>(b) * cells + r;
+                v.q[at] = divide(__dadd_rn(v.q[at], __dmul_rn(t.dt, production[at])), p.denominator[index], p.reciprocal[index]);
+            }
+        }
+
+        template <bool Classes, bool Record>
+        void launch(StateView state, const NuclearView &t, const NuclearPrecomputed &p, double *production, cudaStream_t stream) {
             const int cells = state.nR * state.nz;
             const int lanes = t.nRg < MAX_LANES ? t.nRg : MAX_LANES;
             // Most adjacent cells (16, 8, ..., 1) whose values fit in shared memory.
@@ -136,10 +160,10 @@ namespace cr_cuda {
             int C = 16;
             while (C > 1 && (C * per_cell > SHARED_LIMIT || C * lanes > MAX_THREADS)) C /= 2;
             if (C * per_cell <= SHARED_LIMIT) {
-                nuclear_shared<Classes><<<(cells + C - 1) / C, dim3(C, lanes), C * per_cell, stream>>>(state, t, p, cells);
+                nuclear_shared<Classes, Record><<<(cells + C - 1) / C, dim3(C, lanes), C * per_cell, stream>>>(state, t, p, cells, production);
             } else {
                 // Too many species x bins for one cell in shared memory: read the state in place.
-                nuclear_global<Classes><<<(cells + 15) / 16, dim3(16, lanes), 0, stream>>>(state, t, p, cells);
+                nuclear_global<Classes, Record><<<(cells + 15) / 16, dim3(16, lanes), 0, stream>>>(state, t, p, cells, production);
             }
             CUDA_CHECK_KERNEL();
         }
@@ -190,12 +214,52 @@ namespace cr_cuda {
                 classes ? product_.data() : nullptr, classes ? units : 0, entries};
     }
 
+    namespace {
+        void check_shape(const StateView &state, const NuclearView &t) {
+            if (state.species != t.count || state.nR != t.nR || state.nz != t.nz || state.nrigidity != t.nRg)
+                throw std::invalid_argument("Nuclear density must match the selected isotopes and grids");
+        }
+        bool idle(const StateView &state, const NuclearView &t) {
+            return t.dt == 0.0 || state.nR * state.nz == 0 || t.count == 0 || t.nRg == 0;
+        }
+    } // namespace
+
     void DeviceNuclear::apply(StateView state, cudaStream_t stream) const {
-        if (state.species != view_.count || state.nR != view_.nR || state.nz != view_.nz || state.nrigidity != view_.nRg)
-            throw std::invalid_argument("Nuclear density must match the selected isotopes and grids");
-        if (view_.dt == 0.0 || state.nR * state.nz == 0 || view_.count == 0 || view_.nRg == 0) return;
-        if (pre_.classes > 0) launch<true>(state, view_, pre_, stream);
-        else launch<false>(state, view_, pre_, stream);
+        check_shape(state, view_);
+        if (idle(state, view_)) return;
+        if (pre_.classes > 0) launch<true, false>(state, view_, pre_, nullptr, stream);
+        else launch<false, false>(state, view_, pre_, nullptr, stream);
+    }
+
+    void DeviceNuclear::prepare(StateView state) {
+        check_shape(state, view_);
+        const std::size_t n = static_cast<std::size_t>(state.species) * state.species_stride;
+        if (production_.size() == n) return;
+        production_.allocate(n);
+        if (n > 0) CUDA_CHECK(cudaMemset(production_.data(), 0, n * sizeof(double)));
+    }
+
+    void DeviceNuclear::apply_recording(StateView state, cudaStream_t stream) const {
+        check_shape(state, view_);
+        if (production_.size() != static_cast<std::size_t>(state.species) * state.species_stride)
+            throw std::logic_error("DeviceNuclear::apply_recording needs prepare()");
+        if (idle(state, view_)) return;
+        // The production array is the operator's scratch, written by a const call like the state.
+        double *production = const_cast<double *>(production_.data());
+        if (pre_.classes > 0) launch<true, true>(state, view_, pre_, production, stream);
+        else launch<false, true>(state, view_, pre_, production, stream);
+    }
+
+    void DeviceNuclear::apply_frozen(StateView state, cudaStream_t stream) const {
+        check_shape(state, view_);
+        if (production_.size() != static_cast<std::size_t>(state.species) * state.species_stride)
+            throw std::logic_error("DeviceNuclear::apply_frozen needs prepare()");
+        if (idle(state, view_)) return;
+        const int cells = state.nR * state.nz, bins = view_.count * view_.nRg;
+        const dim3 grid((cells + 255) / 256, bins < 65535 ? bins : 65535);
+        if (pre_.classes > 0) nuclear_frozen<true><<<grid, 256, 0, stream>>>(state, view_, pre_, cells, production_.data());
+        else nuclear_frozen<false><<<grid, 256, 0, stream>>>(state, view_, pre_, cells, production_.data());
+        CUDA_CHECK_KERNEL();
     }
 
 } // namespace cr_cuda

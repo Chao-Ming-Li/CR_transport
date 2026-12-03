@@ -17,6 +17,14 @@ namespace cr_nuclear {
     public:
         Solver(const SpatialGrid &grid, const RgGrid &Rg, const Field2D &gas, const std::vector<cross_section::Isotope> &isotopes, double dt, double helium_enhancement);
         void advance(std::vector<Field3D> &density);
+        // nuclear_interval > 1 (main.cpp): advance() that also stores each species'
+        // production source (q/yr, the value added as dt*source) in production[s], which
+        // must have the density's shape; ghosts of production are left untouched.
+        void advance_recording(std::vector<Field3D> &density, std::vector<Field3D> &production);
+        // One step with the stored production instead of a new one, same arithmetic per bin:
+        //   q = (q + dt*production)/(1.0 + dt*(gas*destruction + decay_rate)).
+        // Destruction and decay act on the current density; only production is frozen.
+        void advance_frozen(std::vector<Field3D> &density, const std::vector<Field3D> &production) const;
         // Instantaneous production and destruction (both nonnegative for q>=0),
         // in q/yr. Output fields must be separate from density and each other.
         void calculate_terms(const std::vector<Field3D> &density, std::vector<Field3D> &production, std::vector<Field3D> &loss) const;
@@ -55,6 +63,7 @@ namespace cr_nuclear {
         std::vector<double> destruction_; // [species][rigidity], cm^3/yr.
         std::vector<std::vector<Transfer>> transfers_; // Grouped by daughter.
         void add_production(int daughter, const std::vector<Field3D> &density, Field3D &source) const;
+        void advance(std::vector<Field3D> &density, std::vector<Field3D> *production);
     };
 
 } // namespace cr_nuclear

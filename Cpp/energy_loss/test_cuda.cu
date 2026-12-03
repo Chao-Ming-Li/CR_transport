@@ -794,6 +794,34 @@ namespace {
         }
     }
 
+    // C14: Solver::advance_recording every `interval` steps (from step 0) and
+    // advance_frozen in between, vs DeviceNuclear::apply_recording / apply_frozen.
+    void compare_frozen_nuclear(cr_nuclear::Solver &cpu, const cr_nuclear::Solver::Tables &t, int max_classes,
+                                std::vector<Field3D> initial, int interval, int steps, const std::string &what, bool print) {
+        DeviceNuclear gpu(t, max_classes);
+        std::vector<Field3D> production(initial.size(), Field3D(initial.front()));
+        for (Field3D &f : production) std::fill(f.data().begin(), f.data().end(), 0.0);
+        int cpu_step = 0, gpu_step = 0;
+        bool prepared = false, refused = false;
+        compare_network_steps(
+            std::move(initial),
+            [&](std::vector<Field3D> &q) {
+                if (cpu_step++ % interval == 0) cpu.advance_recording(q, production);
+                else cpu.advance_frozen(q, production);
+            },
+            [&](StateView v) {
+                if (!prepared) {
+                    try { gpu.apply_frozen(v); } catch (const std::logic_error &) { refused = true; }
+                    gpu.prepare(v);
+                    prepared = true;
+                }
+                if (gpu_step++ % interval == 0) gpu.apply_recording(v);
+                else gpu.apply_frozen(v);
+            },
+            steps, what, 0.0, print);
+        check(refused || t.dt == 0.0, "nuclear frozen step refuses to run before prepare(), " + what);
+    }
+
     // C7: nuclear reactions, GPU vs cr_nuclear::Solver::advance(std::vector<Field3D>&).
     void test_nuclear_all(const SpatialGrid &small, const RgGrid &small_Rg) {
         using cross_section::Isotope;
@@ -855,6 +883,11 @@ namespace {
                                               " (" + std::to_string(t.rate.size()) + " transfers, " + std::to_string(decays) + " decay, " +
                                               mode[variant] + ")",
                                           0.0, variant == 0);
+                    // C14: production recorded every 3rd step, frozen in between.
+                    compare_frozen_nuclear(cpu, t, variant == 2 ? 0 : DeviceNuclear::DEFAULT_GAS_CLASSES,
+                                           signed_zero_initial(grid, small_Rg, t.count), 3, 20,
+                                           std::string("nuclear test grid, frozen production 3, ") + c.label + ", " + mode[variant],
+                                           variant == 0 && dt > 1.0);
                 }
 
             // dt = 0: the CPU returns without touching the density.
@@ -893,6 +926,8 @@ namespace {
             compare_network_steps(signed_zero_initial(grid, Rg, 10), [&](std::vector<Field3D> &q) { cpu.advance(q); },
                                   [&](StateView v) { gpu.apply(v); }, 10,
                                   std::string("nuclear codex grid, network, ") + (profile ? "McMillan + CGM + bubble" : "uniform gas, 1 class"));
+            compare_frozen_nuclear(cpu, cpu.tables(), DeviceNuclear::DEFAULT_GAS_CLASSES, signed_zero_initial(grid, Rg, 10), 4, 10,
+                                   std::string("nuclear codex grid, frozen production 4, ") + (profile ? "McMillan" : "uniform gas"), true);
             if (profile == 0) {
                 const DeviceNuclear dense(cpu.tables(), 0);
                 compare_network_steps(signed_zero_initial(grid, Rg, 10), [&](std::vector<Field3D> &q) { cpu.advance(q); },
@@ -1019,7 +1054,7 @@ namespace {
 
     // C9: the time loop of codex main.cpp, copied literally (sparse source list, four
     // intervals, tail solvers, nuclear after all species, pp on the proton), as the reference.
-    // C13 added the nuclear interval.
+    // C13 added the nuclear interval; C14 made it the production refresh interval.
     struct LoopSetup {
         const SpatialGrid &grid;
         const RgGrid &Rg;
@@ -1043,7 +1078,6 @@ namespace {
         cr_diffusion::Solver diffusion;
         cr_momentum::Solver momentum, momentum_tail;
         cr_nuclear::Solver nuclear;
-        std::optional<cr_nuclear::Solver> nuclear_tail;
         std::optional<cr_pp::Solver> pp, pp_tail;
         int proton = -1;
 
@@ -1055,9 +1089,7 @@ namespace {
                        cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow),
               momentum_tail(p.grid, p.Rg, p.vR, p.vZ, p.model, p.dt * (p.steps % p.mom_interval),
                             cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow),
-              nuclear(p.grid, p.Rg, p.gas, p.isotopes, p.dt * std::min(p.steps, p.nuc_interval), 1.0) {
-            if (p.steps > p.nuc_interval && p.steps % p.nuc_interval != 0)
-                nuclear_tail.emplace(p.grid, p.Rg, p.gas, p.isotopes, p.dt * (p.steps % p.nuc_interval), 1.0);
+              nuclear(p.grid, p.Rg, p.gas, p.isotopes, p.dt, 1.0) {
             const auto it = std::find(p.isotopes.begin(), p.isotopes.end(), cross_section::Isotope::Proton);
             if (p.pp_loss_model == "off") return;
             if (it == p.isotopes.end()) throw std::runtime_error("pp test needs a proton species");
@@ -1089,7 +1121,9 @@ namespace {
         auto &diffusion = solvers.diffusion;
         auto &momentum = solvers.momentum, &momentum_tail = solvers.momentum_tail;
         auto &nuclear = solvers.nuclear;
-        auto &nuclear_tail = solvers.nuclear_tail;
+        std::vector<Field3D> nuclear_production;
+        if (evolve_nuclear && nuc_interval > 1)
+            nuclear_production.assign(count, Field3D(grid, p.Rg));
         auto &pp = solvers.pp, &pp_tail = solvers.pp_tail;
         struct SourceCell {
             std::size_t index;
@@ -1121,9 +1155,13 @@ namespace {
                     solver.advance(density[s]);
                 }
             }
-            if (evolve_nuclear && ((step + 1) % nuc_interval == 0 || step + 1 == steps)) {
-                auto &solver = (step + 1) % nuc_interval == 0 || !nuclear_tail ? nuclear : *nuclear_tail;
-                solver.advance(density);
+            if (evolve_nuclear) {
+                if (nuc_interval == 1)
+                    nuclear.advance(density);
+                else if (step % nuc_interval == 0)
+                    nuclear.advance_recording(density, nuclear_production);
+                else
+                    nuclear.advance_frozen(density, nuclear_production);
             }
             if (pp && ((step + 1) % pp_interval == 0 || step + 1 == steps)) {
                 auto &solver = (step + 1) % pp_interval == 0 || !pp_tail ? *pp : *pp_tail;
@@ -1155,10 +1193,7 @@ namespace {
             op.momentum = &solvers.momentum;
             op.momentum_tail = &solvers.momentum_tail;
         }
-        if (evolve_nuclear) {
-            op.nuclear = &solvers.nuclear;
-            op.nuclear_tail = solvers.nuclear_tail ? &*solvers.nuclear_tail : nullptr;
-        }
+        if (evolve_nuclear) op.nuclear = &solvers.nuclear;
         if (solvers.pp) {
             op.pp = &*solvers.pp;
             op.pp_tail = solvers.pp_tail ? &*solvers.pp_tail : nullptr;
@@ -1263,11 +1298,11 @@ namespace {
                 {"mixed with proton, nuclear + pp discrete", true, true, true, false, "discrete", 11, 3, 2, 4},
                 {"mixed with proton, nuclear + pp continuous", true, true, true, false, "continuous", 11, 3, 2, 4},
                 {"proton, no wind, vA = 0, pp discrete", false, false, false, true, "discrete", 9, 2, 2, 2},
-                {"network, nuclear interval 4 + tail", true, true, true, false, "off", 11, 3, 4, 5, 4},
+                {"network, nuclear interval 4", true, true, true, false, "off", 11, 3, 4, 5, 4},
                 {"network, nuclear interval 5, divisible", true, true, true, false, "off", 10, 2, 3, 3, 5},
                 {"network, steps < nuclear interval", true, true, true, false, "off", 5, 2, 3, 3, 7},
-                {"network, no wind, vA = 0, nuclear 3 + tail", false, false, true, false, "off", 10, 3, 4, 4, 3},
-                {"mixed with proton, nuclear 3 + pp discrete 4, tails", true, true, true, false, "discrete", 11, 3, 2, 4, 3},
+                {"network, no wind, vA = 0, nuclear 3", false, false, true, false, "off", 10, 3, 4, 4, 3},
+                {"mixed with proton, nuclear 3 + pp discrete 4", true, true, true, false, "discrete", 11, 3, 2, 4, 3},
                 {"mixed with proton, nuclear 2 + pp continuous 4", true, true, true, false, "continuous", 11, 3, 2, 4, 2},
             };
             for (const Case &c : cases) {
@@ -1328,7 +1363,7 @@ namespace {
         compare_loop(network_run, true, true, true, "evolver codex grid, network, intervals 6/9", false);
         LoopSetup nuclear_run = network_run;
         nuclear_run.nuc_interval = 6;
-        compare_loop(nuclear_run, true, true, true, "evolver codex grid, network, intervals 6/9, nuclear 6 + tail", false);
+        compare_loop(nuclear_run, true, true, true, "evolver codex grid, network, intervals 6/9, nuclear 6", false);
     }
 
 } // namespace
@@ -1376,7 +1411,7 @@ int main() {
         std::puts("CUDA step C8: pp losses: discrete bitwise equal to the CPU, continuous within 1e-12.");
 
         test_evolver_all(small, small_Rg);
-        std::puts("CUDA step C9: GpuEvolver time loop (four intervals incl. nuclear (C13), tails, pp) equal to the codex main.cpp loop.");
+        std::puts("CUDA step C9: GpuEvolver time loop (intervals, tails, pp, nuclear production interval) equal to the codex main.cpp loop.");
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
         return 1;

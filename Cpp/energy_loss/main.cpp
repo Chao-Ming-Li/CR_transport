@@ -131,12 +131,11 @@ int run_model(int argc, char **argv) {
                                  cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
     cr_momentum::Solver momentum_tail(grid, Rg, vR, vZ, model, dt * (steps % mom_interval),
                                       cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
-    // Nuclear reactions run every nuclear_interval base steps with a tail step at the end, like pp.
+    cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt, helium_enhancement);
+    // Nuclear reactions act every base step; with nuclear_interval > 1 the production
+    // (the expensive part) is recomputed only every nuclear_interval steps, starting at
+    // step 0, and the stored production is reused in between.
     const int nuc_interval = settings.nuclear_interval;
-    cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt * std::min(steps, nuc_interval), helium_enhancement);
-    std::optional<cr_nuclear::Solver> nuclear_tail;
-    if (mode != "proton" && steps > nuc_interval && steps % nuc_interval != 0)
-        nuclear_tail.emplace(grid, Rg, gas, isotopes, dt * (steps % nuc_interval), helium_enhancement);
 
     // pp runs every pp_interval base steps with a tail step at the end, like momentum.
     const int pp_interval = settings.pp_interval;
@@ -167,6 +166,9 @@ int run_model(int argc, char **argv) {
     const bool evolve_advection = settings.wind_km_per_s != 0.0;
     const bool evolve_momentum = evolve_advection || vA != 0.0;
     const bool evolve_nuclear = mode != "proton";
+    std::vector<Field3D> nuclear_production;
+    if (evolve_nuclear && nuc_interval > 1)
+        nuclear_production.assign(count, Field3D(grid, Rg));
     for (int step = 0; step < steps; ++step) {
         for (int s = 0; s < count; ++s) {
             double *values = density[s].data().data();
@@ -183,9 +185,13 @@ int run_model(int argc, char **argv) {
                 solver.advance(density[s]);
             }
         }
-        if (evolve_nuclear && ((step + 1) % nuc_interval == 0 || step + 1 == steps)) {
-            auto &solver = (step + 1) % nuc_interval == 0 || !nuclear_tail ? nuclear : *nuclear_tail;
-            solver.advance(density);
+        if (evolve_nuclear) {
+            if (nuc_interval == 1)
+                nuclear.advance(density);
+            else if (step % nuc_interval == 0)
+                nuclear.advance_recording(density, nuclear_production);
+            else
+                nuclear.advance_frozen(density, nuclear_production);
         }
         if (pp && ((step + 1) % pp_interval == 0 || step + 1 == steps)) {
             auto &solver = (step + 1) % pp_interval == 0 || !pp_tail ? *pp : *pp_tail;

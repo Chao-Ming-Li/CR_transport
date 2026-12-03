@@ -213,21 +213,22 @@ grid; any legacy `nR` and `nz` entries are ignored as inputs.
 
 With `total_time_yr` set, a positive `dt_yr` caps the base timestep.
 If omitted, the solver sizes the base timestep from the configured CFL
-diagnostics. Spatial diffusion and injection use the base step.
-`advection_interval`, `momentum_interval` and `nuclear_interval` specify how
-many base steps to accumulate before advancing each operator. The last update
-uses the remaining duration. These intervals default to one if omitted.
+diagnostics. Spatial diffusion, injection and nuclear reactions use the
+base step. `advection_interval` and `momentum_interval` specify how many
+base steps to accumulate before advancing each operator. The last update
+uses the remaining duration. Both intervals default to one if omitted.
 `pp_interval` schedules the pp collision operator the same way and
 defaults to `momentum_interval`.
-Nuclear reactions use backward Euler, which stays stable and positive for any
-step. `nuclear_loss_scheduled` in `settings.txt` reports the largest
-destruction optical depth per scheduled nuclear step, but it does not bound the
-error: secondaries are produced in one burst per nuclear step and diffuse out of
-the thin gas disk before the next one, and the output is written right after a
-nuclear step, so secondaries in the disk come out too high. On the default grid
-with McMillan gas and `dt_yr = 160`, B/C at R = 8.3 kpc, z = 0 after 2 Myr is
-off by up to 2 % (interval 10), 6 % (60) and 25 % (180), growing with rigidity;
-above |z| = 0.3 kpc the error stays near 1 % or below.
+`nuclear_interval` (default one) sets how many base steps share one
+nuclear production term. Destruction, decay and the stored production act
+every base step with backward Euler; the production of secondaries, the
+expensive part, is recomputed every `nuclear_interval` steps, starting with
+the first. It therefore lags the parents by up to that many steps, and a run
+that starts from zero density has no production during its first interval.
+On the default grid with McMillan gas and `dt_yr = 160`, B/C after 2 Myr is
+low by about 0.1 % (interval 10), 0.8 % (60) and 1.7–2 % (180), nearly
+uniformly in space and rigidity; most of it is the first interval, so the
+relative error shrinks in longer runs.
 The explicit advection CFL check uses the scheduled advection step.
 
 

@@ -1,4 +1,4 @@
-// GpuEvolver (CUDA_PORT.md steps 8-9, CUDA_PORT_CODEX.md C9 and C13). See gpu_evolver.cuh.
+// GpuEvolver (CUDA_PORT.md steps 8-9, CUDA_PORT_CODEX.md C9, C13 and C14). See gpu_evolver.cuh.
 #include "gpu_evolver.cuh"
 
 #include "device_state.cuh"
@@ -17,17 +17,18 @@ namespace cr_cuda {
     namespace {
 
         // Which solver an interval operator uses in a step.
-        enum class Due { None, Main, Tail };
+        // Nuclear: Main (every step, interval 1), Record (new production stored) or Frozen.
+        enum class Due { None, Main, Tail, Record, Frozen };
 
         struct StepKind {
             Due advection = Due::None, momentum = Due::None, nuclear = Due::None, pp = Due::None;
             bool tail() const {
-                return advection == Due::Tail || momentum == Due::Tail || nuclear == Due::Tail || pp == Due::Tail;
+                return advection == Due::Tail || momentum == Due::Tail || pp == Due::Tail;
             }
             // Graph slot of a step without tails.
             int index() const {
                 return (advection == Due::Main) | (momentum == Due::Main) << 1 | (pp == Due::Main) << 2 |
-                       (nuclear == Due::Main) << 3;
+                       (nuclear == Due::Record) << 3;
             }
         };
 
@@ -47,7 +48,6 @@ namespace cr_cuda {
             if (op.momentum) momentum.emplace(op.momentum->tables());
             if (op.momentum && op.momentum_tail) momentum_tail.emplace(op.momentum_tail->tables());
             if (op.nuclear) nuclear.emplace(op.nuclear->tables());
-            if (op.nuclear && op.nuclear_tail) nuclear_tail.emplace(op.nuclear_tail->tables());
             if (op.pp) pp.emplace(op.pp->tables());
             if (op.pp && op.pp_tail) pp_tail.emplace(op.pp_tail->tables());
             state.upload(density);
@@ -57,6 +57,7 @@ namespace cr_cuda {
             if (advection) advection->prepare(v);
             if (momentum) momentum->prepare(v);
             if (momentum_tail) momentum_tail->prepare(v);
+            if (nuclear && schedule.nuclear_interval > 1) nuclear->prepare(v);
             CUDA_CHECK(cudaStreamCreate(&stream));
         }
         ~Impl() {
@@ -77,8 +78,8 @@ namespace cr_cuda {
             if (momentum)
                 k.momentum = (n + 1) % schedule.momentum_interval == 0 ? Due::Main : last ? Due::Tail : Due::None;
             if (nuclear)
-                k.nuclear = (n + 1) % schedule.nuclear_interval == 0 ? Due::Main
-                          : last ? (nuclear_tail ? Due::Tail : Due::Main) : Due::None;
+                k.nuclear = schedule.nuclear_interval == 1 ? Due::Main
+                          : n % schedule.nuclear_interval == 0 ? Due::Record : Due::Frozen;
             if (pp)
                 k.pp = (n + 1) % schedule.pp_interval == 0 ? Due::Main : last ? (pp_tail ? Due::Tail : Due::Main) : Due::None;
             return k;
@@ -96,7 +97,8 @@ namespace cr_cuda {
         }
         void enqueue_nuclear(Due d) {
             if (d == Due::Main) nuclear->apply(state.view(), stream);
-            else if (d == Due::Tail) nuclear_tail->apply(state.view(), stream);
+            else if (d == Due::Record) nuclear->apply_recording(state.view(), stream);
+            else if (d == Due::Frozen) nuclear->apply_frozen(state.view(), stream);
         }
         void enqueue_pp(Due d) {
             if (d == Due::Main) pp->apply(state.view(), proton, stream);
@@ -150,7 +152,7 @@ namespace cr_cuda {
         DeviceDiffusion diffusion;
         std::optional<DeviceAdvection> advection;
         std::optional<DeviceMomentum> momentum, momentum_tail;
-        std::optional<DeviceNuclear> nuclear, nuclear_tail;
+        std::optional<DeviceNuclear> nuclear;
         std::optional<DevicePp> pp, pp_tail;
         cudaStream_t stream = nullptr;
         cudaGraphExec_t graphs[16] = {};

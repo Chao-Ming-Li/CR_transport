@@ -319,7 +319,7 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "pp_interval=" << p.pp_interval << '\n'
                << "pp_step_yr=" << p.dt_yr * std::min(p.steps, p.pp_interval) << '\n'
                << "nuclear_interval=" << p.nuclear_interval << '\n'
-               << "nuclear_step_yr=" << p.dt_yr * std::min(p.steps, p.nuclear_interval) << '\n'
+               << "nuclear_production_step_yr=" << p.dt_yr * std::min(p.steps, p.nuclear_interval) << '\n'
                << "cfl_advection_scheduled=" << cfl.advection * std::min(p.steps, p.advection_interval) << '\n'
                << "cfl_advection_limit=" << cfl.advection_limit << '\n'
                << "cfl_spatial_diffusion_R=" << cfl.spatial_diffusion_R << '\n'
@@ -329,7 +329,6 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "cfl_adiabatic=" << cfl.adiabatic << '\n'
                << "cfl_momentum_combined=" << cfl.momentum << '\n'
                << "nuclear_loss_dt=" << cfl.nuclear_loss << '\n'
-               << "nuclear_loss_scheduled=" << cfl.nuclear_loss * std::min(p.steps, p.nuclear_interval) << '\n'
                << "pp_loss_scheduled=" << cfl.pp_loss << '\n'
                << "cn_nonnegative_rhs_sufficient_limit=2 per ADI axis or combined momentum operator\n"
                << "implicit_indicators=reported without timestep rejection\n"

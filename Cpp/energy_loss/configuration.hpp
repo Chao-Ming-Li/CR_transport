@@ -17,7 +17,7 @@ struct ModelParameters {
     int advection_interval = 1;
     int momentum_interval = 1;
     int pp_interval = 0; // Base steps per pp update; defaults to momentum_interval.
-    int nuclear_interval = 1; // Base steps per nuclear reaction update.
+    int nuclear_interval = 1; // Base steps per recomputation of the nuclear production.
     int nR;
     int nz;
     double R_growth = 1.03;

@@ -25,6 +25,11 @@
 //    which saves one FP64 multiply per transfer. Otherwise d_b and y_b are stored per
 //    cell (two arrays of the state's physical size).
 // Physical cells only: ghosts are untouched, as on the CPU. dt = 0 does nothing.
+//
+// C14 (nuclear_interval > 1): apply_recording() is apply() that also stores every
+// bin's source in a production array laid out like the state (Solver::advance_recording);
+// apply_frozen() is one elementwise step q = (q + dt * production) / d_b with the stored
+// production (Solver::advance_frozen), with the same d_b and divide().
 
 #include "cuda_check.cuh"
 #include "device_state.cuh"
@@ -53,6 +58,11 @@ namespace cr_cuda {
         // Advances every species of state by one reaction step (dt fixed by the tables).
         // state must hold the solver's species, in the solver's isotope order.
         void apply(StateView state, cudaStream_t stream = nullptr) const;
+        // Allocates (once) and zeroes the production array for states of this shape;
+        // call before apply_recording / apply_frozen and outside graph capture.
+        void prepare(StateView state);
+        void apply_recording(StateView state, cudaStream_t stream = nullptr) const;
+        void apply_frozen(StateView state, cudaStream_t stream = nullptr) const;
 
         const NuclearView &view() const noexcept { return view_; }
         int gas_classes() const noexcept { return pre_.classes; }
@@ -60,7 +70,7 @@ namespace cr_cuda {
     private:
         DeviceNuclearTables tables_;
         NuclearView view_;
-        DeviceBuffer<double> denominator_, reciprocal_, product_;
+        DeviceBuffer<double> denominator_, reciprocal_, product_, production_;
         DeviceBuffer<unsigned char> gas_class_;
         NuclearPrecomputed pre_{};
     };
