@@ -77,9 +77,34 @@
 | C7 | 完成（2026-12-02） | 见下方记录 |
 | C8 | 完成（2026-12-02） | 见下方记录 |
 | C9 | 完成（2026-12-02） | 见下方记录 |
-| C10–C12 | 未开始 | |
+| C10 | 完成（2026-12-03） | 见下方记录 |
+| C11–C12 | 未开始 | |
 
 ## 记录（最新在前）
+
+- **C10（2026-12-03）。**
+  - 12 个配置，都由 codex `model.cfg` 改出（`total_time_yr = 1e5`，dt = 160 yr，625 步：advection 尾步 25 步、momentum 尾步 85 步）。CPU 是从 HEAD 重新编译的 `cr_solver`（MSVC /O2），GPU 是 C9 的 `cr_solver_cuda`。
+    - 质子：
+      - p1：默认配置（uniform 气体、z_constant 风、pp 关）。
+      - p2、p3：McMillan + CGM + local bubble，pp 连续、离散。
+      - p4：Bronfferr、radial_saturating、snr 源、pp 离散、pp_interval 50。
+      - p5：Nakanishi + CGM、z_linear、pulsar 源、pp 连续、pp_interval 70。
+      - p6：不给 dt_yr（自动 dt，5429 步）、McMillan、pp 连续。
+      - p7：无风且 vA = 0、McMillan、pp 离散。
+      - p8：radial_constant、gaussian 源、Bronfferr + local bubble、间隔 25/40。
+    - 网络：n1 默认；n2 McMillan + CGM + local bubble、radial_saturating、snr 源。
+    - 自定义列表：
+      - m1：O16、C12、Proton、B10、Be10，Bronfferr、z_linear、pp 连续。
+      - m2：Proton、C12、B11，Nakanishi + local bubble、radial_linear、pp 离散、pp_interval 90。
+  - `compare.py` 新增 `--bitwise`（要求每个值逐位相同，含 ±0）。pp 连续用 `--tolerance 1e-11`，其余用 `--bitwise`。另外逐字节比较 `R_faces/z_faces.bin`，以及去掉输出路径后的 `resolved.cfg`、`settings.txt`。
+  - 结果全部通过：
+    - pp 关闭或离散的 8 个配置，所有物种逐位相同。
+    - pp 连续的 4 个配置，只有 Proton.bin 不同：相对差 2.4e-17–9.5e-17（p6 418 个值、其余 2–2.8 万个值，共 168 万）。m1 里的原子核逐位相同。
+    - 网格面和两个文本输出全部相同。
+  - 耗时（12 个 CPU 进程同时跑，CPU 时间偏大）：
+    - 网络 625 步：CPU 约 570 s，GPU 19 s（循环 28 ms/步）。
+    - 质子 625 步：CPU 20–28 s，GPU 1–2 s（1.4–2.0 ms/步）。
+    - p6 的 5429 步：CPU 171 s，GPU 9 s。
 
 - **C9（2026-12-02）。**
   - `cuda/gpu_evolver.cuh/.cu` 重写：
