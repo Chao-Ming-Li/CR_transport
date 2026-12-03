@@ -127,7 +127,12 @@ int run_model(int argc, char **argv) {
                                  cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
     cr_momentum::Solver momentum_tail(grid, Rg, vR, vZ, model, dt * (steps % mom_interval),
                                       cr_momentum::Boundary::Outflow, cr_momentum::Boundary::Outflow);
-    cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt, helium_enhancement);
+    // Nuclear reactions run every nuclear_interval base steps with a tail step at the end, like pp.
+    const int nuc_interval = settings.nuclear_interval;
+    cr_nuclear::Solver nuclear(grid, Rg, gas, isotopes, dt * std::min(steps, nuc_interval), helium_enhancement);
+    std::optional<cr_nuclear::Solver> nuclear_tail;
+    if (mode != "proton" && steps > nuc_interval && steps % nuc_interval != 0)
+        nuclear_tail.emplace(grid, Rg, gas, isotopes, dt * (steps % nuc_interval), helium_enhancement);
 
     // pp runs every pp_interval base steps with a tail step at the end, like momentum.
     const int pp_interval = settings.pp_interval;
@@ -166,13 +171,16 @@ int run_model(int argc, char **argv) {
         operators.momentum = &momentum;
         operators.momentum_tail = &momentum_tail;
     }
-    if (evolve_nuclear) operators.nuclear = &nuclear;
+    if (evolve_nuclear) {
+        operators.nuclear = &nuclear;
+        operators.nuclear_tail = nuclear_tail ? &*nuclear_tail : nullptr;
+    }
     if (pp) {
         operators.pp = &*pp;
         operators.pp_tail = pp_tail ? &*pp_tail : nullptr;
         operators.proton = static_cast<int>(proton - isotopes.begin());
     }
-    const cr_cuda::GpuEvolver::Schedule schedule{steps, adv_interval, mom_interval, pp_interval};
+    const cr_cuda::GpuEvolver::Schedule schedule{steps, adv_interval, mom_interval, pp_interval, nuc_interval};
     const auto setup_start = std::chrono::steady_clock::now();
     cr_cuda::GpuEvolver evolver(density, source_profile, source_weights, dt, source_rate, schedule, operators);
     // CR_CUDA_PROFILE=1: launch directly with a cudaEvent pair around every operator

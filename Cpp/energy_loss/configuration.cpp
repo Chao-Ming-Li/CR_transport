@@ -49,6 +49,7 @@ ModelParameters read_model_parameters(const std::filesystem::path &path) {
         else if (key == "advection_interval") number >> p.advection_interval;
         else if (key == "momentum_interval") number >> p.momentum_interval;
         else if (key == "pp_interval") number >> p.pp_interval;
+        else if (key == "nuclear_interval") number >> p.nuclear_interval;
         else if (key == "nR") number >> p.nR;
         else if (key == "nz") number >> p.nz;
         else if (key == "R_growth") number >> p.R_growth;
@@ -167,7 +168,7 @@ void validate_model_parameters(const ModelParameters &p) {
     if (p.pp_loss_model == "discrete" && p.pp_kernel_file.empty())
         throw std::runtime_error("pp_loss_model = discrete requires pp_kernel_file");
     // Setup-only checks: prevent invalid grids and singular diffusion coefficients.
-    if (p.advection_interval < 1 || p.momentum_interval < 1 || p.pp_interval < 1)
+    if (p.advection_interval < 1 || p.momentum_interval < 1 || p.pp_interval < 1 || p.nuclear_interval < 1)
         throw std::runtime_error("Operator intervals must be positive");
     if (p.steps < 0 || p.nRg < 1 || p.nRg == std::numeric_limits<int>::max())
         throw std::runtime_error("Require steps >= 0 and 1 <= nRg < INT_MAX");
@@ -238,6 +239,7 @@ void write_model_parameters(const std::filesystem::path &path, const ModelParame
     output << "advection_interval = " << p.advection_interval << '\n';
     output << "momentum_interval = " << p.momentum_interval << '\n';
     output << "pp_interval = " << p.pp_interval << '\n';
+    output << "nuclear_interval = " << p.nuclear_interval << '\n';
     output << "steps = " << p.steps << '\n';
     output << "nR = " << p.nR << '\n';
     output << "nz = " << p.nz << '\n';
@@ -316,6 +318,8 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "momentum_step_yr=" << p.dt_yr * std::min(p.steps, p.momentum_interval) << '\n'
                << "pp_interval=" << p.pp_interval << '\n'
                << "pp_step_yr=" << p.dt_yr * std::min(p.steps, p.pp_interval) << '\n'
+               << "nuclear_interval=" << p.nuclear_interval << '\n'
+               << "nuclear_step_yr=" << p.dt_yr * std::min(p.steps, p.nuclear_interval) << '\n'
                << "cfl_advection_scheduled=" << cfl.advection * std::min(p.steps, p.advection_interval) << '\n'
                << "cfl_advection_limit=" << cfl.advection_limit << '\n'
                << "cfl_spatial_diffusion_R=" << cfl.spatial_diffusion_R << '\n'
@@ -325,6 +329,7 @@ void write_run_parameters(const std::filesystem::path &path, const ModelParamete
                << "cfl_adiabatic=" << cfl.adiabatic << '\n'
                << "cfl_momentum_combined=" << cfl.momentum << '\n'
                << "nuclear_loss_dt=" << cfl.nuclear_loss << '\n'
+               << "nuclear_loss_scheduled=" << cfl.nuclear_loss * std::min(p.steps, p.nuclear_interval) << '\n'
                << "pp_loss_scheduled=" << cfl.pp_loss << '\n'
                << "cn_nonnegative_rhs_sufficient_limit=2 per ADI axis or combined momentum operator\n"
                << "implicit_indicators=reported without timestep rejection\n"

@@ -1,4 +1,4 @@
-// GpuEvolver (CUDA_PORT.md steps 8-9, CUDA_PORT_CODEX.md C9). See gpu_evolver.cuh.
+// GpuEvolver (CUDA_PORT.md steps 8-9, CUDA_PORT_CODEX.md C9 and C13). See gpu_evolver.cuh.
 #include "gpu_evolver.cuh"
 
 #include "device_state.cuh"
@@ -20,11 +20,14 @@ namespace cr_cuda {
         enum class Due { None, Main, Tail };
 
         struct StepKind {
-            Due advection = Due::None, momentum = Due::None, pp = Due::None;
-            bool tail() const { return advection == Due::Tail || momentum == Due::Tail || pp == Due::Tail; }
+            Due advection = Due::None, momentum = Due::None, nuclear = Due::None, pp = Due::None;
+            bool tail() const {
+                return advection == Due::Tail || momentum == Due::Tail || nuclear == Due::Tail || pp == Due::Tail;
+            }
             // Graph slot of a step without tails.
             int index() const {
-                return (advection == Due::Main) | (momentum == Due::Main) << 1 | (pp == Due::Main) << 2;
+                return (advection == Due::Main) | (momentum == Due::Main) << 1 | (pp == Due::Main) << 2 |
+                       (nuclear == Due::Main) << 3;
             }
         };
 
@@ -44,6 +47,7 @@ namespace cr_cuda {
             if (op.momentum) momentum.emplace(op.momentum->tables());
             if (op.momentum && op.momentum_tail) momentum_tail.emplace(op.momentum_tail->tables());
             if (op.nuclear) nuclear.emplace(op.nuclear->tables());
+            if (op.nuclear && op.nuclear_tail) nuclear_tail.emplace(op.nuclear_tail->tables());
             if (op.pp) pp.emplace(op.pp->tables());
             if (op.pp && op.pp_tail) pp_tail.emplace(op.pp_tail->tables());
             state.upload(density);
@@ -72,6 +76,9 @@ namespace cr_cuda {
                 k.advection = (n + 1) % schedule.advection_interval == 0 ? Due::Main : last ? Due::Tail : Due::None;
             if (momentum)
                 k.momentum = (n + 1) % schedule.momentum_interval == 0 ? Due::Main : last ? Due::Tail : Due::None;
+            if (nuclear)
+                k.nuclear = (n + 1) % schedule.nuclear_interval == 0 ? Due::Main
+                          : last ? (nuclear_tail ? Due::Tail : Due::Main) : Due::None;
             if (pp)
                 k.pp = (n + 1) % schedule.pp_interval == 0 ? Due::Main : last ? (pp_tail ? Due::Tail : Due::Main) : Due::None;
             return k;
@@ -87,7 +94,10 @@ namespace cr_cuda {
             if (d == Due::Main) momentum->apply(state.view(), stream);
             else if (d == Due::Tail) momentum_tail->apply(state.view(), stream);
         }
-        void enqueue_nuclear() { if (nuclear) nuclear->apply(state.view(), stream); }
+        void enqueue_nuclear(Due d) {
+            if (d == Due::Main) nuclear->apply(state.view(), stream);
+            else if (d == Due::Tail) nuclear_tail->apply(state.view(), stream);
+        }
         void enqueue_pp(Due d) {
             if (d == Due::Main) pp->apply(state.view(), proton, stream);
             else if (d == Due::Tail) pp_tail->apply(state.view(), proton, stream);
@@ -98,7 +108,7 @@ namespace cr_cuda {
             enqueue_diffusion();
             enqueue_advection(k.advection);
             enqueue_momentum(k.momentum);
-            enqueue_nuclear();
+            enqueue_nuclear(k.nuclear);
             enqueue_pp(k.pp);
         }
 
@@ -140,10 +150,10 @@ namespace cr_cuda {
         DeviceDiffusion diffusion;
         std::optional<DeviceAdvection> advection;
         std::optional<DeviceMomentum> momentum, momentum_tail;
-        std::optional<DeviceNuclear> nuclear;
+        std::optional<DeviceNuclear> nuclear, nuclear_tail;
         std::optional<DevicePp> pp, pp_tail;
         cudaStream_t stream = nullptr;
-        cudaGraphExec_t graphs[8] = {};
+        cudaGraphExec_t graphs[16] = {};
 #ifdef CR_CUDA_DEBUG
         bool use_graphs = false;
 #else
@@ -157,7 +167,8 @@ namespace cr_cuda {
         if (density.empty()) throw std::invalid_argument("GpuEvolver needs at least one species");
         if (source_weights.size() != density.size())
             throw std::invalid_argument("GpuEvolver needs one source weight per species");
-        if (schedule.steps < 0 || schedule.advection_interval < 1 || schedule.momentum_interval < 1 || schedule.pp_interval < 1)
+        if (schedule.steps < 0 || schedule.advection_interval < 1 || schedule.momentum_interval < 1 ||
+            schedule.pp_interval < 1 || schedule.nuclear_interval < 1)
             throw std::invalid_argument("GpuEvolver needs steps >= 0 and intervals >= 1");
         const int steps = schedule.steps;
         if (operators.advection && steps % schedule.advection_interval != 0 && !operators.advection_tail)
@@ -212,7 +223,7 @@ namespace cr_cuda {
                 CUDA_CHECK(cudaEventRecord(e[3], m.stream));
                 m.enqueue_momentum(k.momentum);
                 CUDA_CHECK(cudaEventRecord(e[4], m.stream));
-                m.enqueue_nuclear();
+                m.enqueue_nuclear(k.nuclear);
                 CUDA_CHECK(cudaEventRecord(e[5], m.stream));
                 m.enqueue_pp(k.pp);
                 CUDA_CHECK(cudaEventRecord(e[6], m.stream));

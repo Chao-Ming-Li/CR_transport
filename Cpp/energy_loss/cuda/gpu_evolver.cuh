@@ -1,22 +1,22 @@
 #pragma once
 // Whole time loop of cr_solver on the device (CUDA_PORT.md steps 8-9; codex schedule,
-// CUDA_PORT_CODEX.md step C9).
+// CUDA_PORT_CODEX.md steps C9 and C13).
 //
 // Plain C++ interface (no CUDA types), so host-only files such as main_cuda.cpp
 // can include it. Step n of codex main.cpp does, for all species at once:
-//   source -> diffusion -> advection (if due) -> momentum (if due) -> nuclear (if on)
+//   source -> diffusion -> advection (if due) -> momentum (if due) -> nuclear (if due)
 //   -> pp on the proton (if due)
 // which equals main.cpp's per-species loop: only nuclear and pp act after every
 // species' transport, as on the CPU.
 //
-// Advection, momentum and pp are each due when (n + 1) % interval == 0, with the main
-// solver; otherwise at the last step (n + 1 == steps) with the tail solver, exactly as
-// main.cpp chooses (pp: the main solver when there is no pp tail). The advection tail
-// reuses the advection tables with the tail solver's dt (equal arithmetic: dt is only a
-// factor in the update); the momentum and pp tails have tables of their own.
+// Advection, momentum, nuclear and pp are each due when (n + 1) % interval == 0, with the
+// main solver; otherwise at the last step (n + 1 == steps) with the tail solver, exactly
+// as main.cpp chooses (nuclear and pp: the main solver when there is no tail). The
+// advection tail reuses the advection tables with the tail solver's dt (equal arithmetic:
+// dt is only a factor in the update); the other tails have tables of their own.
 //
 // All work goes to one stream owned by the evolver. run() replays each step as a CUDA
-// graph, one per combination of due main operators (up to 8 kinds), captured on first
+// graph, one per combination of due main operators (up to 16 kinds), captured on first
 // use; a step that uses a tail solver (only the last one) is launched directly. The
 // kernels are the same either way, so the result is bitwise identical with and without
 // graphs.
@@ -38,14 +38,15 @@ namespace cr_cuda {
         // constructor. A null pointer turns that operator off (codex main.cpp: no wind ->
         // no advection; no wind and vA = 0 -> no momentum; proton mode -> no nuclear;
         // pp_loss_model = off -> no pp). A tail is needed when its operator is on and
-        // steps is not a multiple of its interval (pp: optional, as in main.cpp).
+        // steps is not a multiple of its interval (nuclear and pp: optional, as in main.cpp).
         struct Operators {
             const cr_diffusion::Solver &diffusion;
             const cr_advection::Solver *advection = nullptr;      // dt * min(steps, advection_interval)
             const cr_advection::Solver *advection_tail = nullptr; // dt * (steps % advection_interval)
             const cr_momentum::Solver *momentum = nullptr;
             const cr_momentum::Solver *momentum_tail = nullptr;
-            const cr_nuclear::Solver *nuclear = nullptr;
+            const cr_nuclear::Solver *nuclear = nullptr;      // dt * min(steps, nuclear_interval)
+            const cr_nuclear::Solver *nuclear_tail = nullptr; // dt * (steps % nuclear_interval)
             const cr_pp::Solver *pp = nullptr;
             const cr_pp::Solver *pp_tail = nullptr;
             int proton = -1; // species index pp acts on
@@ -54,7 +55,7 @@ namespace cr_cuda {
         // The step count fixes the tails; the intervals are main.cpp's.
         struct Schedule {
             int steps = 0;
-            int advection_interval = 1, momentum_interval = 1, pp_interval = 1;
+            int advection_interval = 1, momentum_interval = 1, pp_interval = 1, nuclear_interval = 1;
         };
 
         // Device time per operator, summed over the profiled steps (milliseconds).
