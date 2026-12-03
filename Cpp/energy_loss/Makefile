@@ -22,7 +22,7 @@ TESTS = test_field test_spatial test_momentum test_diffusion_model test_nuclear 
 NVCC ?= nvcc
 CUDA_ARCH ?= 80 86
 NVCCFLAGS ?= -O3 -std=c++20 $(foreach a,$(CUDA_ARCH),-gencode arch=compute_$(a),code=sm_$(a)) -Xcompiler -Wall,-Wextra
-CUDA_HEADERS = cuda/cuda_check.cuh cuda/device_state.cuh cuda/device_tables.cuh cuda/kernels_source.cuh cuda/kernels_diffusion.cuh cuda/kernels_boundary.cuh cuda/kernels_advection.cuh cuda/kernels_momentum.cuh cuda/kernels_nuclear.cuh cuda/gpu_evolver.cuh cuda/kernels_pp.cuh
+CUDA_HEADERS = cuda/cuda_check.cuh cuda/fast_divide.cuh cuda/device_state.cuh cuda/device_tables.cuh cuda/kernels_source.cuh cuda/kernels_diffusion.cuh cuda/kernels_boundary.cuh cuda/kernels_advection.cuh cuda/kernels_momentum.cuh cuda/kernels_nuclear.cuh cuda/gpu_evolver.cuh cuda/kernels_pp.cuh
 CUDA_SOURCES = cuda/kernels_source.cu cuda/kernels_diffusion.cu cuda/kernels_boundary.cu cuda/kernels_advection.cu cuda/kernels_momentum.cu cuda/kernels_nuclear.cu cuda/kernels_pp.cu cuda/gpu_evolver.cu
 
 .PHONY: all openmp test test-openmp cuda test-cuda clean

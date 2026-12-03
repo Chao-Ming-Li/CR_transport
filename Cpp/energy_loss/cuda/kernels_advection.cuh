@@ -12,6 +12,9 @@
 //     reconstructed = c + slope*(xf-xc), clamped to the two face cells.
 //   update kernel, thread = cell: value = 0 - (fr_up - fr_lo)/V - (fz_up - fz_lo)/dz,
 //     out = base + dt * value (V = R_center*R_width, divided, not multiplied by an inverse).
+//   C11: divisions by the fixed geometry (dl, dr, dl+dr, V, dz) use precomputed reciprocals
+//     with divide() of fast_divide.cuh, which is bitwise IEEE division; the limiter's
+//     divisions of two data values still use __ddiv_rn.
 // Both directions are always computed, also where every velocity is zero: the CPU
 // does, and the zero fluxes can change the sign of zero densities.
 // SSPRK2 writes its stages to a scratch copy and averages 0.5*n + 0.5*stage into
@@ -26,6 +29,16 @@
 #include "device_tables.cuh"
 
 namespace cr_cuda {
+
+    // Reciprocals of the fixed divisors (fast_divide.cuh), side arrays indexed by face like
+    // AdvectionSideView; sum = dl + dr as the CPU forms it.
+    struct AdvectionSideReciprocals {
+        const double *inverse_left, *inverse_right, *sum, *inverse_sum;
+    };
+    struct AdvectionReciprocals {
+        AdvectionSideReciprocals radial_positive, radial_negative, vertical_positive, vertical_negative;
+        const double *inverse_volume, *inverse_width;
+    };
 
     class DeviceAdvection {
     public:
@@ -51,6 +64,8 @@ namespace cr_cuda {
                    bool radial, bool vertical, cudaStream_t stream);
         DeviceAdvectionTables tables_;
         AdvectionView view_;
+        DeviceBuffer<double> reciprocal_data_; // storage of rcp_
+        AdvectionReciprocals rcp_{};
         DeviceBuffer<double> stage_, fr_, fz_;
         std::size_t planes_ = 0; // species * nrigidity the flux arrays are sized for.
     };

@@ -1,6 +1,7 @@
 // Advection flux / update kernels (CUDA_PORT.md step 5, CUDA_PORT_CODEX.md C5). See kernels_advection.cuh.
 #include "kernels_advection.cuh"
 #include "kernels_boundary.cuh"
+#include "fast_divide.cuh"
 
 #include <cmath>
 #include <stdexcept>
@@ -35,12 +36,14 @@ namespace cr_cuda {
         }
 
         // PLM branch of face_value() in spatial_solver.cpp, including the std::clamp to the two face cells.
+        // C11: the geometric divisions use the precomputed reciprocals (divide(), bitwise IEEE).
         template <Limiter L>
-        __device__ __forceinline__ double plm_face(double l, double c, double r, const AdvectionSideView &s, int f, bool positive) {
+        __device__ __forceinline__ double plm_face(double l, double c, double r, const AdvectionSideView &s,
+                                                   const AdvectionSideReciprocals &y, int f, bool positive) {
             const double dl = s.left_spacing[f], dr = s.right_spacing[f];
-            const double sl = __ddiv_rn(__dsub_rn(c, l), dl);
-            const double sr = __ddiv_rn(__dsub_rn(r, c), dr);
-            const double sc = __ddiv_rn(__dsub_rn(r, l), __dadd_rn(dl, dr));
+            const double sl = divide(__dsub_rn(c, l), dl, y.inverse_left[f]);
+            const double sr = divide(__dsub_rn(r, c), dr, y.inverse_right[f]);
+            const double sc = L == Limiter::MC ? divide(__dsub_rn(r, l), y.sum[f], y.inverse_sum[f]) : 0.0; // only MC uses it
             const double reconstructed = __dadd_rn(c, __dmul_rn(limited_slope<L>(sl, sc, sr), s.offset[f]));
             const double neighbor = positive ? r : l;
             const double lo = neighbor < c ? neighbor : c;
@@ -58,14 +61,15 @@ namespace cr_cuda {
 
         template <Limiter L, bool Constant>
         __device__ __forceinline__ double face_value(const double *p, std::size_t stride, int n, int f, bool positive,
-                                                     const AdvectionSideView &pos, const AdvectionSideView &neg) {
+                                                     const AdvectionSideView &pos, const AdvectionSideView &neg,
+                                                     const AdvectionSideReciprocals &ypos, const AdvectionSideReciprocals &yneg) {
             const int cell = positive ? f - 1 : f;
             const double c = axis_value(p, stride, cell, n);
             if constexpr (Constant) {
                 return c;
             } else {
                 return plm_face<L>(axis_value(p, stride, cell - 1, n), c, axis_value(p, stride, cell + 1, n),
-                                   positive ? pos : neg, f, positive);
+                                   positive ? pos : neg, positive ? ypos : yneg, f, positive);
             }
         }
 
@@ -75,7 +79,7 @@ namespace cr_cuda {
 
         // Radial faces i = 1..nR, rows j = 0..nz-1. Thread = (plane, i, j), j fastest.
         template <Limiter L, bool Constant>
-        __global__ void radial_flux(StateView v, const double *in, double *fr, AdvectionView t, unsigned total) {
+        __global__ void radial_flux(StateView v, const double *in, double *fr, AdvectionView t, AdvectionReciprocals y, unsigned total) {
             const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
             if (n >= total) return;
             const unsigned faces = static_cast<unsigned>(v.nR) * v.nz;
@@ -85,13 +89,14 @@ namespace cr_cuda {
             const double *column = in + sk * v.plane + NG * v.row + (j + NG); // column[m*row] = n(m, j)
             const double vel = t.vR[(i + NG) * t.vR_stride + (j + NG)];
             const bool positive = vel >= 0;
-            const double value = face_value<L, Constant>(column, v.row, v.nR, i, positive, t.radial_positive, t.radial_negative);
+            const double value = face_value<L, Constant>(column, v.row, v.nR, i, positive, t.radial_positive, t.radial_negative,
+                                                            y.radial_positive, y.radial_negative);
             fr[(static_cast<std::size_t>(sk) * (v.nR + 1) + i) * v.nz + j] = __dmul_rn(__dmul_rn(t.radial_face[i], vel), value);
         }
 
         // Vertical faces j = 1..nz, columns i = 0..nR-1. Thread = (plane, i, j), j fastest.
         template <Limiter L, bool Constant>
-        __global__ void vertical_flux(StateView v, const double *in, double *fz, AdvectionView t, unsigned total) {
+        __global__ void vertical_flux(StateView v, const double *in, double *fz, AdvectionView t, AdvectionReciprocals y, unsigned total) {
             const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
             if (n >= total) return;
             const unsigned faces = static_cast<unsigned>(v.nR) * v.nz;
@@ -101,7 +106,8 @@ namespace cr_cuda {
             const double *row = in + sk * v.plane + static_cast<std::size_t>(i + NG) * v.row + NG; // row[m] = n(i, m)
             const double vel = t.vZ[(i + NG) * t.vZ_stride + (j + NG)];
             const bool positive = vel >= 0;
-            const double value = face_value<L, Constant>(row, 1, v.nz, j, positive, t.vertical_positive, t.vertical_negative);
+            const double value = face_value<L, Constant>(row, 1, v.nz, j, positive, t.vertical_positive, t.vertical_negative,
+                                                            y.vertical_positive, y.vertical_negative);
             fz[(static_cast<std::size_t>(sk) * v.nR + i) * (v.nz + 1) + j] = __dmul_rn(vel, value);
         }
 
@@ -109,7 +115,7 @@ namespace cr_cuda {
         // With average != nullptr (SSPRK2 second stage) the stage result r is not stored;
         // instead average = 0.5 * average + 0.5 * r, the CPU's final average, fused.
         __global__ void update(StateView v, const double *base, double *out, double *average, const double *fr, const double *fz,
-                               AdvectionView t, double dt, bool radial, bool vertical, unsigned total) {
+                               AdvectionView t, AdvectionReciprocals y, double dt, bool radial, bool vertical, unsigned total) {
             const unsigned n = blockIdx.x * blockDim.x + threadIdx.x;
             if (n >= total) return;
             const unsigned cells = static_cast<unsigned>(v.nR) * v.nz;
@@ -119,11 +125,11 @@ namespace cr_cuda {
             double value = 0.0;
             if (radial) {
                 const double *f = fr + (static_cast<std::size_t>(sk) * (v.nR + 1) + i) * v.nz + j;
-                value = __dsub_rn(value, __ddiv_rn(__dsub_rn(f[v.nz], f[0]), t.radial_volume[i]));
+                value = __dsub_rn(value, divide(__dsub_rn(f[v.nz], f[0]), t.radial_volume[i], y.inverse_volume[i]));
             }
             if (vertical) {
                 const double *f = fz + (static_cast<std::size_t>(sk) * v.nR + i) * (v.nz + 1) + j;
-                value = __dsub_rn(value, __ddiv_rn(__dsub_rn(f[1], f[0]), t.vertical_width[j]));
+                value = __dsub_rn(value, divide(__dsub_rn(f[1], f[0]), t.vertical_width[j], y.inverse_width[j]));
             }
             const std::size_t cell = sk * v.plane + static_cast<std::size_t>(i + NG) * v.row + (j + NG);
             const double result = __dadd_rn(base[cell], __dmul_rn(dt, value));
@@ -135,20 +141,64 @@ namespace cr_cuda {
 
         template <Limiter L, bool Constant>
         void launch_fluxes(StateView v, const double *in, double *fr, double *fz, const AdvectionView &t,
-                           bool radial, bool vertical, unsigned total, cudaStream_t stream) {
+                           const AdvectionReciprocals &y, bool radial, bool vertical, unsigned total, cudaStream_t stream) {
             if (radial) {
-                radial_flux<L, Constant><<<blocks_for(total), THREADS, 0, stream>>>(v, in, fr, t, total);
+                radial_flux<L, Constant><<<blocks_for(total), THREADS, 0, stream>>>(v, in, fr, t, y, total);
                 CUDA_CHECK_KERNEL();
             }
             if (vertical) {
-                vertical_flux<L, Constant><<<blocks_for(total), THREADS, 0, stream>>>(v, in, fz, t, total);
+                vertical_flux<L, Constant><<<blocks_for(total), THREADS, 0, stream>>>(v, in, fz, t, y, total);
                 CUDA_CHECK_KERNEL();
             }
         }
 
+        // Side reciprocals: 1/dl, 1/dr, dl + dr (as the CPU forms it) and 1/(dl + dr), per face.
+        __global__ void side_reciprocals(AdvectionSideView s, int faces, double *inverse_left, double *inverse_right,
+                                         double *sum, double *inverse_sum) {
+            const int f = blockIdx.x * blockDim.x + threadIdx.x;
+            if (f >= faces) return;
+            const double dl = s.left_spacing[f], dr = s.right_spacing[f], total = __dadd_rn(dl, dr);
+            inverse_left[f] = reciprocal_or_zero(dl);
+            inverse_right[f] = reciprocal_or_zero(dr);
+            sum[f] = total;
+            inverse_sum[f] = reciprocal_or_zero(total);
+        }
+
+        __global__ void reciprocals(const double *d, int n, double *y) {
+            const int m = blockIdx.x * blockDim.x + threadIdx.x;
+            if (m < n) y[m] = reciprocal_or_zero(d[m]);
+        }
+
     } // namespace
 
-    DeviceAdvection::DeviceAdvection(const cr_advection::Solver::Tables &t) : tables_(t), view_(tables_.view()) {}
+    DeviceAdvection::DeviceAdvection(const cr_advection::Solver::Tables &t) : tables_(t), view_(tables_.view()) {
+        // Layout of reciprocal_data_: four sides of 4 arrays (radial sides nR+1 faces, vertical nz+1),
+        // then 1/volume (nR) and 1/width (nz).
+        const int nR = t.nR, nz = t.nz;
+        const std::size_t size = 8 * static_cast<std::size_t>(nR + 1) + 8 * static_cast<std::size_t>(nz + 1) + nR + nz;
+        reciprocal_data_.allocate(size);
+        double *p = reciprocal_data_.data();
+        auto side = [&](const AdvectionSideView &s, int faces) {
+            AdvectionSideReciprocals y{p, p + faces, p + 2 * faces, p + 3 * faces};
+            if (faces > 0)
+                side_reciprocals<<<(faces + THREADS - 1) / THREADS, THREADS>>>(s, faces, p, p + faces, p + 2 * faces, p + 3 * faces);
+            CUDA_CHECK_KERNEL();
+            p += 4 * static_cast<std::size_t>(faces);
+            return y;
+        };
+        rcp_.radial_positive = side(view_.radial_positive, nR + 1);
+        rcp_.radial_negative = side(view_.radial_negative, nR + 1);
+        rcp_.vertical_positive = side(view_.vertical_positive, nz + 1);
+        rcp_.vertical_negative = side(view_.vertical_negative, nz + 1);
+        rcp_.inverse_volume = p;
+        if (nR > 0) reciprocals<<<(nR + THREADS - 1) / THREADS, THREADS>>>(view_.radial_volume, nR, p);
+        CUDA_CHECK_KERNEL();
+        p += nR;
+        rcp_.inverse_width = p;
+        if (nz > 0) reciprocals<<<(nz + THREADS - 1) / THREADS, THREADS>>>(view_.vertical_width, nz, p);
+        CUDA_CHECK_KERNEL();
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     void DeviceAdvection::euler(StateView state, const double *in, const double *base, double *out, double *average,
                                 double dt, bool radial, bool vertical, cudaStream_t stream) {
@@ -157,19 +207,19 @@ namespace cr_cuda {
         const bool constant = view_.options.reconstruction == cr_advection::Reconstruction::Constant;
         switch (view_.options.limiter) {
             case Limiter::Minmod:
-                constant ? launch_fluxes<Limiter::Minmod, true>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream)
-                         : launch_fluxes<Limiter::Minmod, false>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream);
+                constant ? launch_fluxes<Limiter::Minmod, true>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream)
+                         : launch_fluxes<Limiter::Minmod, false>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream);
                 break;
             case Limiter::VanLeer:
-                constant ? launch_fluxes<Limiter::VanLeer, true>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream)
-                         : launch_fluxes<Limiter::VanLeer, false>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream);
+                constant ? launch_fluxes<Limiter::VanLeer, true>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream)
+                         : launch_fluxes<Limiter::VanLeer, false>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream);
                 break;
             case Limiter::MC:
-                constant ? launch_fluxes<Limiter::MC, true>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream)
-                         : launch_fluxes<Limiter::MC, false>(state, in, fr_.data(), fz_.data(), view_, radial, vertical, total, stream);
+                constant ? launch_fluxes<Limiter::MC, true>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream)
+                         : launch_fluxes<Limiter::MC, false>(state, in, fr_.data(), fz_.data(), view_, rcp_, radial, vertical, total, stream);
                 break;
         }
-        update<<<blocks_for(total), THREADS, 0, stream>>>(state, base, out, average, fr_.data(), fz_.data(), view_, dt, radial, vertical, total);
+        update<<<blocks_for(total), THREADS, 0, stream>>>(state, base, out, average, fr_.data(), fz_.data(), view_, rcp_, dt, radial, vertical, total);
         CUDA_CHECK_KERNEL();
     }
 

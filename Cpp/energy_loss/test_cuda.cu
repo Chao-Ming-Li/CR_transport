@@ -9,9 +9,11 @@
 // C7: nuclear reactions (Be10 decay, codex operation order).
 // C8: pp losses (discrete bitwise; continuous to 1e-12, log/expm1 on the device).
 // C9: GpuEvolver vs the codex main.cpp loop (intervals, tails, graphs, profile).
+// C11: divide() of fast_divide.cuh equals __ddiv_rn bitwise (random and edge-case operands).
 #include "cuda/cuda_check.cuh"
 #include "cuda/gpu_evolver.cuh"
 #include "cuda/device_state.cuh"
+#include "cuda/fast_divide.cuh"
 #include "cuda/kernels_advection.cuh"
 #include "cuda/kernels_momentum.cuh"
 #include "cuda/kernels_nuclear.cuh"
@@ -169,6 +171,54 @@ namespace {
                               std::string("state indexing, ") + label);
                     }
         std::printf("  state %-14s %d species, %.1f MB\n", label, species, state.bytes() / 1e6);
+    }
+
+    // C11: divide(a, d, reciprocal_or_zero(d)) vs __ddiv_rn(a, d), bitwise. Operands: random
+    // mantissas, all-ones and power-of-two neighbourhoods, both signs, zeros and subnormals for a;
+    // a in 2^[emin_a, emax_a], |d| in 2^[emin_d, emax_d].
+    __device__ __forceinline__ unsigned long long mix64(unsigned long long x) {
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
+        return x;
+    }
+    __device__ double make_double(unsigned long long bits, int emin, int emax, int mode) {
+        unsigned long long m = bits & 0xFFFFFFFFFFFFFULL;
+        if (mode == 1) m = 0xFFFFFFFFFFFFFULL ^ (bits >> 60);
+        if (mode == 2) m = bits >> 60;
+        const int e = emin + static_cast<int>((bits >> 52) % static_cast<unsigned long long>(emax - emin + 1));
+        return __longlong_as_double(static_cast<long long>((static_cast<unsigned long long>(e + 1023) << 52) | m));
+    }
+    __global__ void division_check(unsigned long long *bad, unsigned long long seed, int emin_a, int emax_a, int emin_d, int emax_d,
+                                   int iterations) {
+        const unsigned long long t = blockIdx.x * static_cast<unsigned long long>(blockDim.x) + threadIdx.x;
+        for (int n = 0; n < iterations; ++n) {
+            const unsigned long long r1 = mix64(seed ^ (t * 0x9E3779B97F4A7C15ULL + n)), r2 = mix64(r1 + 0x632BE59BD9B4E019ULL);
+            double a = make_double(r1, emin_a, emax_a, (r1 >> 62) == 1 ? 1 : (r1 >> 62) == 2 ? 2 : 0);
+            if (r2 & 1) a = -a;
+            if ((r1 & 0xF0) == 0x10) a = (r1 & 0x100) ? 0.0 : -0.0;
+            if ((r1 & 0xF0) == 0x20) a = __longlong_as_double(static_cast<long long>(r1 & 0x800FFFFFFFFFFFFFULL));
+            const int mode = static_cast<int>((r2 >> 61) % 4);
+            double d = make_double(r2, emin_d, emax_d, mode == 3 ? 0 : mode);
+            if (r2 & 0x200) d = -d;
+            const double fast = divide(a, d, reciprocal_or_zero(d)), exact = __ddiv_rn(a, d);
+            if (__double_as_longlong(fast) != __double_as_longlong(exact)) atomicAdd(bad, 1ULL);
+        }
+    }
+
+    void test_division() {
+        DeviceBuffer<unsigned long long> bad(1);
+        const int blocks = 1024, threads = 256, iterations = 128;
+        const struct { int ea0, ea1, ed0, ed1; } ranges[] = {{-900, 900, 0, 0}, {-900, 900, -40, 40}, {-60, 60, 0, 0},
+                                                             {-1022, -800, -10, 10}, {800, 1023, -40, 40}};
+        double cases = 0.0;
+        for (const auto &r : ranges) {
+            bad.fill_zero();
+            division_check<<<blocks, threads>>>(bad.data(), 0x5DEECE66DULL + r.ea0 * 7919 + r.ed1, r.ea0, r.ea1, r.ed0, r.ed1, iterations);
+            CUDA_CHECK_KERNEL();
+            check(bad.to_host()[0] == 0, "divide() equals __ddiv_rn for a in 2^[" + std::to_string(r.ea0) + ", " + std::to_string(r.ea1) +
+                                             "], d in 2^[" + std::to_string(r.ed0) + ", " + std::to_string(r.ed1) + "]");
+            cases += static_cast<double>(blocks) * threads * iterations;
+        }
+        std::printf("  divide() vs __ddiv_rn: %.2e operand pairs, all bitwise equal (fallback ranges included)\n", cases);
     }
 
     // max|a - b| / max|b| over physical cells; also whether ghosts are bitwise equal
@@ -423,22 +473,38 @@ namespace {
             try { d.apply(other.view()); } catch (const std::invalid_argument &) { thrown = true; }
             check(thrown, "diffusion rejects a state with a different rigidity count");
             thrown = false;
-            try { d.set_tile_lines(12); } catch (const std::invalid_argument &) { thrown = true; }
-            check(thrown, "diffusion rejects an unsupported tile size");
+            try { d.set_tile_lines(-2); } catch (const std::invalid_argument &) { thrown = true; }
+            check(thrown, "diffusion rejects tile size -2");
+            thrown = false;
+            try { d.set_tile_lines(1025); } catch (const std::invalid_argument &) { thrown = true; }
+            check(thrown, "diffusion rejects tile size 1025");
         }
-        check(diffusion_tile_lines(100) == 32 && diffusion_tile_lines(200) == 16 && diffusion_tile_lines(400) == 8 &&
-              diffusion_tile_lines(1000) == -1, "automatic diffusion tile sizes");
+        // C11: automatic tile = most lines of which three blocks fit in an SM's shared memory.
+        {
+            int device = 0, shared = 0, reserved = 0;
+            CUDA_CHECK(cudaGetDevice(&device));
+            CUDA_CHECK(cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
+            CUDA_CHECK(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
+            for (int nz : {12, 100, 200, 400, 1000}) {
+                const int lines = diffusion_tile_lines(nz), line_bytes = ((nz + 4) | 1) * 8;
+                check(lines >= 1 && 3 * (lines * line_bytes + reserved) <= shared && 3 * ((lines + 1) * line_bytes + reserved) > shared,
+                      "automatic diffusion tile size for nz = " + std::to_string(nz));
+            }
+            check(diffusion_tile_lines(100000) == -1, "rows too long for a tile use the untiled sweep");
+            check(diffusion_tile_threads() >= 32 && diffusion_tile_threads() % 32 == 0, "tile threads");
+        }
 
         // The codex grid of model.cfg (nz = 200: 16-line tiles), at the model.cfg dt and a 60x larger one.
         const SpatialGrid grid = codex_grid();
         const RgGrid Rg = codex_Rg();
         check(grid.nR() == 140 && grid.nz() == 200 && Rg.size() == 60, "codex grid size");
-        check(diffusion_tile_lines(grid.nz()) == 16, "codex grid uses 16-line tiles");
+        const int auto_lines = diffusion_tile_lines(grid.nz());
+        std::printf("  codex grid: automatic z tile %d lines x %d threads\n", auto_lines, diffusion_tile_threads());
         const auto model = codex_diffusion_model();
         cr_diffusion::Solver base(grid, Rg, model, 160.0), large(grid, Rg, model, 1e4);
         test_diffusion(grid, Rg, 10, base, 20, 0, "codex grid, dt 160 yr, network");
         test_diffusion(grid, Rg, 1, large, 20, 0, "codex grid, dt 1e4 yr, proton");
-        for (int lines : {32, 8, -1})
+        for (int lines : {32, 20, 13, 8, 1, -1})
             test_diffusion(grid, Rg, 1, base, 5, lines, "codex grid, dt 160 yr, tile " + std::to_string(lines));
 
         // Timing of each tile choice on the codex grid (all bitwise identical, checked above).
@@ -449,7 +515,8 @@ namespace {
             std::printf("  diffusion codex grid, %2d species, ms/step:", species);
             for (int lines : {0, 32, 16, 8, -1}) {
                 d.set_tile_lines(lines);
-                std::printf("  %s %.3f", lines == 0 ? "auto(16)" : lines == -1 ? "untiled" : ("tile " + std::to_string(lines)).c_str(),
+                std::printf("  %s %.3f", lines == 0 ? ("auto(" + std::to_string(auto_lines) + ")").c_str()
+                                         : lines == -1 ? "untiled" : ("tile " + std::to_string(lines)).c_str(),
                             time_diffusion(d, state, 20));
             }
             std::printf("\n");
@@ -735,10 +802,14 @@ namespace {
                                               Isotope::B11, Isotope::B10, Isotope::Be10, Isotope::Be9, Isotope::Be7};
         {
             const SpatialGrid &grid = small;
-            // Nonuniform gas with gas-free cells, where only Be10 decay acts.
-            Field2D gas(grid);
+            // Nonuniform gas with gas-free cells, where only Be10 decay acts (per-cell
+            // denominators), and gas with three values, one of them 0 (C11 gas classes).
+            Field2D gas(grid), few(grid);
             for (int i = 0; i < grid.nR(); ++i)
-                for (int j = 0; j < grid.nz(); ++j) gas(i, j) = (i + j) % 5 == 0 ? 0.0 : 1e6 * (1.0 + 0.3 * std::cos(i * j));
+                for (int j = 0; j < grid.nz(); ++j) {
+                    gas(i, j) = (i + j) % 5 == 0 ? 0.0 : 1e6 * (1.0 + 0.3 * std::cos(i * j));
+                    few(i, j) = (i + j) % 5 == 0 ? 0.0 : (i * j) % 3 == 0 ? 1.3e6 : 0.7e6;
+                }
 
             struct Case {
                 const char *label;
@@ -757,8 +828,10 @@ namespace {
             // dt 1e-6 yr: collisions dominate (Gamma*dt ~ 0.3 in gas); 1e5 yr: Be10 decay matters (Gamma*dt ~ 0.05)
             // and collisions are very stiff.
             for (const double dt : {1e-6, 1e5})
-                for (const Case &c : cases) {
-                    Solver cpu(grid, small_Rg, gas, c.isotopes, dt, c.helium);
+                for (const Case &c : cases)
+                for (int variant = 0; variant < 3; ++variant) {
+                    // 0: varying gas, per cell; 1: three gas values, classes; 2: the same, per cell forced.
+                    Solver cpu(grid, small_Rg, variant ? few : gas, c.isotopes, dt, c.helium);
                     const Solver::Tables t = cpu.tables();
                     const auto decays = std::count(t.decay.begin(), t.decay.end(), 1);
                     const bool be10 = std::find(c.isotopes.begin(), c.isotopes.end(), Isotope::Be10) != c.isotopes.end();
@@ -773,11 +846,15 @@ namespace {
                         }
                         check(position_be10 < position_b10, "Be10 is updated before B10");
                     }
-                    const DeviceNuclear gpu(t);
+                    const DeviceNuclear gpu(t, variant == 2 ? 0 : DeviceNuclear::DEFAULT_GAS_CLASSES);
+                    check(gpu.gas_classes() == (variant == 1 ? 3 : 0), "nuclear gas classes");
+                    static const char *const mode[] = {"per cell", "3 gas classes", "3 values, per cell"};
                     compare_network_steps(signed_zero_initial(grid, small_Rg, t.count), [&](std::vector<Field3D> &q) { cpu.advance(q); },
                                           [&](StateView v) { gpu.apply(v); }, 20,
                                           std::string("nuclear test grid, dt ") + (dt < 1.0 ? "1e-6" : "1e5") + ", " + c.label +
-                                              " (" + std::to_string(t.rate.size()) + " transfers, " + std::to_string(decays) + " decay)");
+                                              " (" + std::to_string(t.rate.size()) + " transfers, " + std::to_string(decays) + " decay, " +
+                                              mode[variant] + ")",
+                                          0.0, variant == 0);
                 }
 
             // dt = 0: the CPU returns without touching the density.
@@ -812,9 +889,15 @@ namespace {
             else initialize_gas(gas, 1.0, grid, "McMillan", true, true);
             Solver cpu(grid, Rg, gas, network, 160.0, 1.0);
             const DeviceNuclear gpu(cpu.tables());
+            check(gpu.gas_classes() == (profile ? 0 : 1), "nuclear codex grid gas classes");
             compare_network_steps(signed_zero_initial(grid, Rg, 10), [&](std::vector<Field3D> &q) { cpu.advance(q); },
                                   [&](StateView v) { gpu.apply(v); }, 10,
-                                  std::string("nuclear codex grid, network, ") + (profile ? "McMillan + CGM + bubble" : "uniform gas"));
+                                  std::string("nuclear codex grid, network, ") + (profile ? "McMillan + CGM + bubble" : "uniform gas, 1 class"));
+            if (profile == 0) {
+                const DeviceNuclear dense(cpu.tables(), 0);
+                compare_network_steps(signed_zero_initial(grid, Rg, 10), [&](std::vector<Field3D> &q) { cpu.advance(q); },
+                                      [&](StateView v) { dense.apply(v); }, 10, "nuclear codex grid, network, uniform gas, per cell");
+            }
             if (profile == 0) {
                 DeviceState state(10, Field3D(grid, Rg));
                 state.upload(smooth_initial(grid, Rg, 10));
@@ -1245,6 +1328,8 @@ int main() {
         test_state(codex, codex_bins, 10, "codex grid");
         CUDA_CHECK(cudaDeviceSynchronize());
         std::puts("CUDA step 2: device buffers and state layout passed (tables: test_cuda_tables).");
+        test_division();
+        std::puts("CUDA step C11: reciprocal division (fast_divide.cuh) bitwise equal to IEEE division.");
 
         const std::vector<double> network = {1.0, 0.5, 0.25, 0.1, 0.05, 0.0, 1e-3, 2e-2, 0.7, 3.0};
         test_source(small, small_Rg, {1.0, 0.3, 1e-4}, "thin_disk", 2.0, 0.5, 0.0, "test grid");

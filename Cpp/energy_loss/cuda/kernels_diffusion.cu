@@ -55,14 +55,27 @@ namespace cr_cuda {
             const double lower = t.vertical_lower[kk * t.nz + j], upper = t.vertical_upper[kk * t.nz + j];
             const int jb = j > 0 ? j - 1 : 0; // reflecting lower ghost: n(i, -1) = n(i, 0)
             const bool has_above = j + 1 < v.nz; // absorbing outer ghost: n(i, nz) = 0
+            const std::size_t r = static_cast<std::size_t>(kk) * t.nR;
+            const double *a = t.radial_a + r, *cp = t.radial_cp + r, *inverse_pivot = t.radial_inverse_pivot + r;
+            // C11: the explicit z half step of row i feeds the Thomas forward elimination
+            // directly (same values and order as materializing it first, one pass less).
+            double *x = out + j;
+            double previous = 0.0;
             for (int i = 0; i < v.nR; ++i) {
                 const double *cell = in + static_cast<std::size_t>(i) * v.row;
                 const double c = cell[j];
                 const double above = has_above ? cell[j + 1] : 0.0;
-                out[static_cast<std::size_t>(i) * v.row + j] = explicit_half_step(c, cell[jb], above, lower, upper, t.half_dt);
+                const double value = explicit_half_step(c, cell[jb], above, lower, upper, t.half_dt);
+                previous = i == 0 ? __dmul_rn(value, inverse_pivot[0])
+                                  : __dmul_rn(__dsub_rn(value, __dmul_rn(a[i], previous)), inverse_pivot[i]);
+                x[static_cast<std::size_t>(i) * v.row] = previous;
             }
-            const std::size_t r = static_cast<std::size_t>(kk) * t.nR;
-            thomas(out + j, v.row, v.nR, t.radial_a + r, t.radial_cp + r, t.radial_inverse_pivot + r);
+            double next = previous;
+            for (int i = v.nR - 2; i >= 0; --i) {
+                double &value = x[static_cast<std::size_t>(i) * v.row];
+                next = __dsub_rn(value, __dmul_rn(cp[i], next));
+                value = next;
+            }
         }
 
         // Step 2: (I - dt/2 L_z) result = (I + dt/2 L_R) intermediate. Thread = line (s, k, i).
@@ -105,8 +118,7 @@ namespace cr_cuda {
         // shared memory, then the z ghosts. Phase 3, all threads: the rows, ghosts
         // included, back to the state (coalesced). Same arithmetic, in the same order,
         // as vertical_sweep, so the result is bitwise identical.
-        template <int L>
-        __global__ void vertical_sweep_tiled(StateView v, const double *scratch, DiffusionView t, std::size_t lines, int pitch) {
+        __global__ void vertical_sweep_tiled(StateView v, const double *scratch, DiffusionView t, std::size_t lines, int pitch, int L) {
             extern __shared__ double tile[];
             const std::size_t first = static_cast<std::size_t>(blockIdx.x) * L;
             const int nz = v.nz, width = nz + 2 * NG;
@@ -150,28 +162,10 @@ namespace cr_cuda {
             }
         }
 
-        constexpr int TILE_THREADS = 256;  // threads per block (phase 2 uses the first L)
         constexpr std::size_t TILE_SHARED_LIMIT = 48 * 1024; // no opt-in needed below this
 
         int tile_pitch(int nz) { return (nz + 2 * DeviceState::NG) | 1; } // odd: no bank conflicts in phase 2
         std::size_t tile_bytes(int lines, int nz) { return static_cast<std::size_t>(lines) * tile_pitch(nz) * sizeof(double); }
-
-        template <int L>
-        void launch_tiled(StateView state, const double *scratch, const DiffusionView &t, std::size_t lines, cudaStream_t stream) {
-            const int pitch = tile_pitch(state.nz);
-            const std::size_t shared = tile_bytes(L, state.nz);
-            if (shared > TILE_SHARED_LIMIT) {
-                int device = 0, optin = 0;
-                CUDA_CHECK(cudaGetDevice(&device));
-                CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-                if (shared > static_cast<std::size_t>(optin))
-                    throw std::invalid_argument("Diffusion z tile exceeds the device's shared memory per block");
-                CUDA_CHECK(cudaFuncSetAttribute(vertical_sweep_tiled<L>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                static_cast<int>(shared)));
-            }
-            const unsigned blocks = static_cast<unsigned>((lines + L - 1) / L);
-            vertical_sweep_tiled<L><<<blocks, TILE_THREADS, shared, stream>>>(state, scratch, t, lines, pitch);
-        }
 
         unsigned blocks_for(std::size_t n) { return static_cast<unsigned>((n + THREADS - 1) / THREADS); }
 
@@ -184,33 +178,83 @@ namespace cr_cuda {
         CUDA_CHECK_KERNEL();
     }
 
+    void launch_diffusion_vertical_tiled(StateView state, const double *scratch, DiffusionView t, int L, int threads,
+                                         cudaStream_t stream) {
+        const std::size_t lines = static_cast<std::size_t>(state.species) * state.nrigidity * state.nR;
+        if (lines == 0) return;
+        if (L < 1 || threads < L || threads > 1024) throw std::invalid_argument("Diffusion tile needs 1 <= lines <= threads <= 1024");
+        const int pitch = tile_pitch(state.nz);
+        const std::size_t shared = tile_bytes(L, state.nz);
+        if (shared > TILE_SHARED_LIMIT) {
+            int device = 0, optin = 0;
+            CUDA_CHECK(cudaGetDevice(&device));
+            CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+            if (shared > static_cast<std::size_t>(optin))
+                throw std::invalid_argument("Diffusion z tile exceeds the device's shared memory per block");
+            CUDA_CHECK(cudaFuncSetAttribute(vertical_sweep_tiled, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));
+        }
+        const unsigned blocks = static_cast<unsigned>((lines + L - 1) / L);
+        vertical_sweep_tiled<<<blocks, threads, shared, stream>>>(state, scratch, t, lines, pitch, L);
+        CUDA_CHECK_KERNEL();
+    }
+
+    namespace {
+        // Shared memory and thread limits of the current device's SMs (queried once per device).
+        struct SmLimits {
+            int shared_per_sm, reserved_per_block, threads_per_sm;
+        };
+        SmLimits sm_limits() {
+            static int cached_device = -1;
+            static SmLimits cached{};
+            int device = 0;
+            CUDA_CHECK(cudaGetDevice(&device));
+            if (device != cached_device) {
+                CUDA_CHECK(cudaDeviceGetAttribute(&cached.shared_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
+                CUDA_CHECK(cudaDeviceGetAttribute(&cached.reserved_per_block, cudaDevAttrReservedSharedMemoryPerBlock, device));
+                CUDA_CHECK(cudaDeviceGetAttribute(&cached.threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, device));
+                cached_device = device;
+            }
+            return cached;
+        }
+        constexpr int TILE_BLOCKS_PER_SM = 3;
+    } // namespace
+
     int diffusion_tile_lines(int nz) {
-        for (int lines : {32, 16, 8})
-            if (tile_bytes(lines, nz) <= TILE_SHARED_LIMIT) return lines;
-        return -1;
+        // C11: Thomas (phase 2) is one serial chain per line, so the sweep is limited by the
+        // lines resident per SM. The largest tile of which three blocks fit in an SM's shared
+        // memory (codex grid on sm_86: 20 lines, 3 x 33 KB of 100 KB); three blocks let the
+        // coalesced phases of one block overlap the Thomas phase of another.
+        const SmLimits m = sm_limits();
+        const long long per_block = m.shared_per_sm / TILE_BLOCKS_PER_SM - m.reserved_per_block;
+        const long long lines = per_block / static_cast<long long>(tile_bytes(1, nz));
+        return lines >= 1 ? static_cast<int>(lines < 1024 ? lines : 1024) : -1;
+    }
+
+    int diffusion_tile_threads() {
+        const int threads = sm_limits().threads_per_sm / TILE_BLOCKS_PER_SM / 32 * 32; // 512 on sm_86, 672 on sm_80
+        return threads < 1024 ? threads : 1024;
     }
 
     void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream, int tile_lines) {
         const std::size_t lines = static_cast<std::size_t>(state.species) * state.nrigidity * state.nR;
         if (lines == 0) return;
-        switch (tile_lines == 0 ? diffusion_tile_lines(state.nz) : tile_lines) {
-            case 32: launch_tiled<32>(state, scratch, t, lines, stream); break;
-            case 16: launch_tiled<16>(state, scratch, t, lines, stream); break;
-            case 8: launch_tiled<8>(state, scratch, t, lines, stream); break;
-            case -1:
-                // Very long rows (nz > ~760): the untiled sweep, one thread per line in global memory.
-                vertical_sweep<<<blocks_for(lines), THREADS, 0, stream>>>(state, scratch, t, lines);
-                break;
-            default: throw std::invalid_argument("Diffusion tile lines must be 0, -1, 8, 16 or 32");
+        const int L = tile_lines == 0 ? diffusion_tile_lines(state.nz) : tile_lines;
+        if (L == -1) {
+            // Rows too long for any tile: the untiled sweep, one thread per line in global memory.
+            vertical_sweep<<<blocks_for(lines), THREADS, 0, stream>>>(state, scratch, t, lines);
+            CUDA_CHECK_KERNEL();
+            return;
         }
-        CUDA_CHECK_KERNEL();
+        if (L < 1 || L > 1024) throw std::invalid_argument("Diffusion tile lines must be 0, -1 or 1..1024");
+        const int rounded = (L + 31) / 32 * 32;
+        const int threads = diffusion_tile_threads();
+        launch_diffusion_vertical_tiled(state, scratch, t, L, rounded > threads ? rounded : threads, stream);
     }
 
     DeviceDiffusion::DeviceDiffusion(const cr_diffusion::Solver::Tables &t) : tables_(t), view_(tables_.view()) {}
 
     void DeviceDiffusion::set_tile_lines(int lines) {
-        if (lines != 0 && lines != -1 && lines != 8 && lines != 16 && lines != 32)
-            throw std::invalid_argument("Diffusion tile lines must be 0, -1, 8, 16 or 32");
+        if (lines < -1 || lines > 1024) throw std::invalid_argument("Diffusion tile lines must be 0, -1 or 1..1024");
         tile_lines_ = lines;
     }
 

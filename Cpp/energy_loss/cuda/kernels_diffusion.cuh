@@ -4,9 +4,11 @@
 // from the solver's exported Thomas factors (Solver::Tables):
 //   1. R sweep, one thread per line (s, k, j):
 //        line_i = n(i,j) + half_dt * (lz_j (n(i,j-1) - n(i,j)) + uz_j (n(i,j+1) - n(i,j)))
-//        Thomas over i with the radial factors -> scratch
+//        Thomas over i with the radial factors -> scratch (C11: each line_i feeds the
+//        forward elimination as it is formed, one pass over memory less)
 //   2. z sweep, one thread per line (s, k, i): the same with the axes swapped,
-//        reading scratch and writing the state, plus this row's z ghosts
+//        reading scratch and writing the state, plus this row's z ghosts; lines are
+//        tiled through shared memory (C11: tile size from the device, three blocks per SM)
 //   3. R ghost rows (launch_radial_ghosts, kernels_boundary.cuh).
 // Ghost values follow apply_boundary_conditions (reflecting lower faces, zero
 // outer ghosts). They are applied inline where a sweep reads them, so the input
@@ -36,7 +38,7 @@ namespace cr_cuda {
         bool active() const noexcept { return view_.active; }
 
         // Lines per block of the tiled z sweep: 0 = automatic (diffusion_tile_lines),
-        // 8, 16 or 32 to force a size, -1 = untiled sweep. Every choice is bitwise identical;
+        // 1..1024 to force a size, -1 = untiled sweep. Every choice is bitwise identical;
         // forcing exists for tests and benchmarks.
         void set_tile_lines(int lines);
 
@@ -47,9 +49,12 @@ namespace cr_cuda {
         DeviceBuffer<double> scratch_;
     };
 
-    // Automatic tile size for rows of nz cells: the largest of 32, 16, 8 lines whose
-    // tile fits in 48 KB of shared memory (no opt-in), or -1 (untiled) when none does.
+    // Automatic tile size for rows of nz cells on the current device: the most lines of
+    // which three blocks fit in one SM's shared memory (nz = 200: 20 lines with the 100 KB
+    // of sm_86, 33 with the 164 KB of sm_80), or -1 (untiled) when not even one line fits.
     int diffusion_tile_lines(int nz);
+    // Threads per block of the automatic tiled sweep: a third of an SM's threads (512 on sm_86, 672 on sm_80).
+    int diffusion_tile_threads();
 
     // Low-level launches. scratch has the layout of state (at least
     // species * species_stride elements); only its physical cells are used.
@@ -58,5 +63,8 @@ namespace cr_cuda {
     // to more shared memory (throws if the device allows less).
     void launch_diffusion_vertical(StateView state, const double *scratch, DiffusionView t, cudaStream_t stream = nullptr,
                                    int tile_lines = 0);
+    // The tiled z sweep with L lines per block and `threads` threads per block (benchmarks).
+    void launch_diffusion_vertical_tiled(StateView state, const double *scratch, DiffusionView t, int L, int threads,
+                                         cudaStream_t stream = nullptr);
 
 } // namespace cr_cuda
